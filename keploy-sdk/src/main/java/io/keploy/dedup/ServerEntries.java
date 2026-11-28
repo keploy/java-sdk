@@ -131,6 +131,10 @@ final class ServerEntries implements ClassFileTransformer {
         // Jetty 11/12 interfaces & helpers loaded on every server startup whose
         // static dispatch helpers are never invoked during normal HTTP requests;
         // fail closed immediately on call if any app or container path uses them.
+        // Note: LATCH_ON_CALL skips the load-time constant-pool scan for the
+        // class as a whole so only the named methods latch; for all 6 classes
+        // below, any other method that touches a JDK executor is still guarded
+        // at runtime by the JDK sink bridge.
         addLatchOnCall("org/eclipse/jetty/util/component/Graceful",
                 "jetty-graceful-shutdown", "shutdown");
         addLatchOnCall("org/eclipse/jetty/util/VirtualThreads",
@@ -151,6 +155,54 @@ final class ServerEntries implements ClassFileTransformer {
 
     private static void addLatchOnCall(String className, String label, String... methods) {
         LATCH_ON_CALL.put(className, new LatchEntry(label, new HashSet<>(Arrays.asList(methods))));
+    }
+
+    // Server-owned executor/scheduler sinks whose internal queues bypass JDK
+    // concurrency sinks or sit in SinkAllowlist.SERVER_POOL_CALLERS. Hooked at
+    // method entry with RequestGate.onServerExecutorSink so internal server
+    // callers pass while app, library, and reflective callers fail closed.
+    private static final class ServerExecutorSinkEntry {
+        final String sinkName;
+        final String allowedPrefix1;
+        final String allowedPrefix2;
+        final Set<String> methods;
+
+        ServerExecutorSinkEntry(String sinkName, String allowedPrefix1, String allowedPrefix2, Set<String> methods) {
+            this.sinkName = sinkName;
+            this.allowedPrefix1 = allowedPrefix1;
+            this.allowedPrefix2 = allowedPrefix2;
+            this.methods = methods;
+        }
+    }
+
+    private static final Map<String, ServerExecutorSinkEntry> SERVER_EXECUTOR_SINKS = new HashMap<>();
+
+    static {
+        addServerExecutorSink("org/eclipse/jetty/util/thread/QueuedThreadPool",
+                "org.eclipse.jetty.", null, "execute", "tryExecute");
+        addServerExecutorSink("org/eclipse/jetty/util/thread/MonitoredQueuedThreadPool",
+                "org.eclipse.jetty.", null, "execute");
+        addServerExecutorSink("org/eclipse/jetty/util/thread/ExecutorThreadPool",
+                "org.eclipse.jetty.", null, "execute", "tryExecute");
+        addServerExecutorSink("org/eclipse/jetty/util/thread/ReservedThreadExecutor",
+                "org.eclipse.jetty.", null, "execute", "tryExecute");
+        addServerExecutorSink("org/eclipse/jetty/util/thread/TryExecutor$NoTryExecutor",
+                "org.eclipse.jetty.", null, "execute");
+        addServerExecutorSink("org/eclipse/jetty/util/thread/ScheduledExecutorScheduler",
+                "org.eclipse.jetty.", null, "schedule");
+        addServerExecutorSink("org/eclipse/jetty/util/thread/TimerScheduler",
+                "org.eclipse.jetty.", null, "schedule");
+        addServerExecutorSink("io/undertow/util/PipeliningExecutor",
+                "io.undertow.", "org.xnio.", "execute");
+        addServerExecutorSink("org/xnio/nio/WorkerThread",
+                "io.undertow.", "org.xnio.", "execute", "executeAfter", "executeAtInterval");
+    }
+
+    private static void addServerExecutorSink(String internalName, String allowedPrefix1, String allowedPrefix2,
+            String... methods) {
+        SERVER_EXECUTOR_SINKS.put(internalName, new ServerExecutorSinkEntry(
+                internalName.replace('/', '.'), allowedPrefix1, allowedPrefix2,
+                new HashSet<>(Arrays.asList(methods))));
     }
 
     // Classes of servers that are not counted, so that the log can name them
@@ -382,6 +434,8 @@ final class ServerEntries implements ClassFileTransformer {
                     "org/eclipse/jetty/io/SelectorManager",
                     "org/eclipse/jetty/io/ssl/SslConnection$DecryptedEndPoint",
                     "org/eclipse/jetty/io/ssl/SslConnection$DecryptedEndPoint$IncompleteWriteCallback",
+                    // Jetty 12.0.16 (jetty-io, SslConnection.java): Jetty 12 rename of DecryptedEndPoint
+                    // & IncompleteWriteCallback; dispatches TLS handshake/fill/flush callbacks on Jetty's pool.
                     "org/eclipse/jetty/io/ssl/SslConnection$SslEndPoint",
                     "org/eclipse/jetty/io/ssl/SslConnection$SslEndPoint$IncompleteWriteCallback",
                     "org/eclipse/jetty/server/AbstractConnector",
@@ -391,18 +445,27 @@ final class ServerEntries implements ClassFileTransformer {
                     "org/eclipse/jetty/server/HttpConnection",
                     "org/eclipse/jetty/server/HttpInput",
                     "org/eclipse/jetty/server/ShutdownMonitor",
+                    // Jetty 12.1.0 (jetty-server, ShutdownService.java): Jetty 12.1 replacement for
+                    // ShutdownMonitor; runs container shutdown lifecycle only, zero user callbacks.
                     "org/eclipse/jetty/server/ShutdownService",
                     "org/eclipse/jetty/server/handler/ShutdownHandler$1",
+                    // Jetty 12.0.16 (jetty-server, internal/HttpConnection.java): Jetty 12 relocation of
+                    // HttpConnection & its HTTP/1 stream handler; servlet requests enter hooked ServletChannel.
                     "org/eclipse/jetty/server/internal/HttpConnection",
                     "org/eclipse/jetty/server/internal/HttpConnection$HttpStreamOverHTTP1",
                     "org/eclipse/jetty/util/thread/ExecutorThreadPool",
                     "org/eclipse/jetty/util/thread/QueuedThreadPool",
                     "org/eclipse/jetty/util/thread/ReservedThreadExecutor",
                     "org/eclipse/jetty/util/thread/ScheduledExecutorScheduler",
+                    // Jetty 12.0.16 (jetty-util, SerializedInvoker.java): internal channel-state callback
+                    // serializer used by HttpChannelState$HttpChannelSerializedInvoker; non-Jetty executors
+                    // remain guarded by the JDK sink bridge.
                     "org/eclipse/jetty/util/thread/SerializedInvoker$Link",
                     "org/eclipse/jetty/util/thread/ShutdownThread",
                     "org/eclipse/jetty/util/thread/TimerScheduler",
                     "org/eclipse/jetty/util/thread/TryExecutor$NoTryExecutor",
+                    // Jetty 11.0.24 / 12.0.16 (jetty-util, AdaptiveExecutionStrategy.java): Jetty 10+
+                    // replacement for EatWhatYouKill; dispatches connector I/O onto Jetty's QueuedThreadPool.
                     "org/eclipse/jetty/util/thread/strategy/AdaptiveExecutionStrategy",
                     "org/eclipse/jetty/util/thread/strategy/EatWhatYouKill",
                     "org/eclipse/jetty/util/thread/strategy/ExecuteProduceConsume",
@@ -460,11 +523,17 @@ final class ServerEntries implements ClassFileTransformer {
                     "io/micrometer/core/instrument/HighCardinalityTagsDetector",
                     "org/springframework/beans/factory/support/DefaultListableBeanFactory",
                     "org/springframework/boot/actuate/context/ShutdownEndpoint",
+                    // Spring Boot 3.4.5 (spring-boot-autoconfigure, BackgroundPreinitializer.java:55-120):
+                    // Spring Boot 3.x counterpart of BackgroundPreinitializingApplicationListener; spawns
+                    // one joined "background-preinit" thread warming built-in initializers, zero user callbacks.
                     "org/springframework/boot/autoconfigure/BackgroundPreinitializer",
                     "org/springframework/boot/autoconfigure/condition/OnClassCondition$ThreadedOutcomesResolver",
                     "org/springframework/boot/autoconfigure/preinitialize/BackgroundPreinitializingApplicationListener",
                     "org/springframework/boot/autoconfigure/ssl/FileWatcher$WatcherThread",
                     "org/springframework/boot/context/metrics/buffering/BufferingApplicationStartup",
+                    // Spring Boot 4.x (spring-boot-jetty, GracefulShutdown.java) & Spring Boot 3.4.5
+                    // (spring-boot, web/embedded/jetty/GracefulShutdown.java:50-75): spawns one
+                    // "jetty-shutdown" thread closing Jetty connectors at shutdown, zero user callbacks.
                     "org/springframework/boot/jetty/GracefulShutdown",
                     "org/springframework/boot/tomcat/GracefulShutdown",
                     "org/springframework/boot/tomcat/TomcatWebServer",
@@ -592,7 +661,8 @@ final class ServerEntries implements ClassFileTransformer {
             "addListener", "addCallback", "transform", "transformAsync", "catching", "catchingAsync",
             "poll", "basicConsume", "receive", "setMessageListener",
             "offer", "put", "transfer", "tryTransfer",
-            "send", "sendDefault", "convertAndSend", "convertSendAndReceive", "sendAndReceive")));
+            "send", "sendDefault", "convertAndSend", "convertSendAndReceive", "sendAndReceive",
+            "executeAfter", "executeAtInterval")));
 
     // CompletableFuture *Async instance methods rewritten to RequestGate.
     private static final Map<String, Set<String>> CF_ASYNC_INSTANCE_METHODS =
@@ -892,6 +962,10 @@ final class ServerEntries implements ClassFileTransformer {
         LatchEntry latchEntry = LATCH_ON_CALL.get(className);
         if (latchEntry != null) {
             return hookLatchOnCall(loader, className, protectionDomain, classfileBuffer, latchEntry);
+        }
+        ServerExecutorSinkEntry sinkEntry = SERVER_EXECUTOR_SINKS.get(className);
+        if (sinkEntry != null) {
+            return hookServerExecutorSink(loader, className, protectionDomain, classfileBuffer, sinkEntry);
         }
         Entry entry = ENTRIES.get(className);
         if (entry == null) {
@@ -1522,6 +1596,28 @@ final class ServerEntries implements ClassFileTransformer {
                 return null;
             }
         }
+        ServerExecutorSinkEntry sinkEntry = SERVER_EXECUTOR_SINKS.get(className);
+        if (sinkEntry != null) {
+            synchronized (changed) {
+                Set<String> names = changed.get(loader);
+                if (names == null || !names.contains(className)) {
+                    return null;
+                }
+            }
+            try {
+                byte[] rehooked = wrapServerExecutorSink(classfile, sinkEntry);
+                if (rehooked == null) {
+                    asyncHookFailed = true;
+                    LOGGER.log(Level.WARNING, "Keploy dedup could not re-hook " + className
+                            + ": none of " + sinkEntry.methods + " found");
+                }
+                return rehooked;
+            } catch (Throwable t) {
+                asyncHookFailed = true;
+                LOGGER.log(Level.WARNING, "Keploy dedup could not re-hook " + className, t);
+                return null;
+            }
+        }
         Entry entry = ENTRIES.get(className);
         if (entry == null) {
             byte[] currentBytes = classfile;
@@ -1950,6 +2046,103 @@ final class ServerEntries implements ClassFileTransformer {
         return alreadyHooked[0] ? classfile : writer.toByteArray();
     }
 
+    private byte[] hookServerExecutorSink(ClassLoader loader, String className, ProtectionDomain protectionDomain,
+            byte[] classfileBuffer, ServerExecutorSinkEntry sinkEntry) {
+        String name = className.replace('/', '.');
+        try {
+            if (!canAccessGate(loader, protectionDomain)) {
+                asyncHookFailed = true;
+                LOGGER.log(Level.WARNING, "Keploy dedup cannot hook server executor sink " + name
+                        + ": its loader/module cannot access keploy-sdk.jar", (Throwable) null);
+                return null;
+            }
+            byte[] wrapped = wrapServerExecutorSink(classfileBuffer, sinkEntry);
+            if (wrapped == null) {
+                asyncHookFailed = true;
+                LOGGER.log(Level.WARNING, "Keploy dedup cannot hook server executor sink " + name
+                        + ": none of " + sinkEntry.methods + " found");
+                return null;
+            }
+            synchronized (changed) {
+                Set<String> names = changed.get(loader);
+                if (names == null) {
+                    names = new HashSet<>();
+                    changed.put(loader, names);
+                }
+                names.add(className);
+            }
+            return wrapped;
+        } catch (Throwable t) {
+            asyncHookFailed = true;
+            LOGGER.log(Level.WARNING, "Keploy dedup could not hook server executor sink " + name, t);
+            return null;
+        }
+    }
+
+    static byte[] wrapServerExecutorSink(byte[] classfile, final ServerExecutorSinkEntry sinkEntry) {
+        ClassReader reader = new ClassReader(classfile);
+        ClassWriter writer = new ClassWriter(reader, 0);
+        final boolean[] found = {false};
+        final boolean[] alreadyHooked = {false};
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                    String[] exceptions) {
+                MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                if (mv == null
+                        || (access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0
+                        || !sinkEntry.methods.contains(name)
+                        || descriptor == null
+                        || !descriptor.startsWith("(Ljava/lang/Runnable;")) {
+                    return mv;
+                }
+                found[0] = true;
+                return new MethodVisitor(Opcodes.ASM9, mv) {
+                    private boolean injected;
+
+                    @Override
+                    public void visitCode() {
+                        super.visitCode();
+                        if (!injected) {
+                            injected = true;
+                            super.visitLdcInsn(sinkEntry.sinkName);
+                            super.visitLdcInsn(sinkEntry.allowedPrefix1);
+                            if (sinkEntry.allowedPrefix2 != null) {
+                                super.visitLdcInsn(sinkEntry.allowedPrefix2);
+                            } else {
+                                super.visitInsn(Opcodes.ACONST_NULL);
+                            }
+                            super.visitVarInsn(Opcodes.ALOAD, 1);
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, GATE,
+                                    "onServerExecutorSink",
+                                    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;)V",
+                                    false);
+                        }
+                    }
+
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String mname, String desc,
+                            boolean isInterface) {
+                        if (opcode == Opcodes.INVOKESTATIC && GATE.equals(owner)
+                                && "onServerExecutorSink".equals(mname)) {
+                            alreadyHooked[0] = true;
+                        }
+                        super.visitMethodInsn(opcode, owner, mname, desc, isInterface);
+                    }
+
+                    @Override
+                    public void visitMaxs(int maxStack, int maxLocals) {
+                        super.visitMaxs(Math.max(maxStack, 4), maxLocals);
+                    }
+                };
+            }
+        }, 0);
+        if (!found[0]) {
+            return null;
+        }
+        return alreadyHooked[0] ? classfile : writer.toByteArray();
+    }
+
     private static boolean hasDispatchPrimitiveReference(byte[] classfile) {
         if (classfile == null || classfile.length < 16) {
             return false;
@@ -2231,6 +2424,14 @@ final class ServerEntries implements ClassFileTransformer {
         return false;
     }
 
+    // XNIO 3.x org/xnio/XnioExecutor.java: Key executeAfter(Runnable, long, TimeUnit) and
+    // Key executeAtInterval(Runnable, long, TimeUnit), implemented by XnioIoThread
+    // (nio WorkerThread queues them on the selector thread's delay queue).
+    private static boolean isXnioDelayedExecute(String mname, String desc) {
+        return ("executeAfter".equals(mname) || "executeAtInterval".equals(mname))
+                && "(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Lorg/xnio/XnioExecutor$Key;".equals(desc);
+    }
+
     private static boolean isTimerSchedule(String owner, String mname, String desc) {
         return "java/util/Timer".equals(owner)
                 && ("schedule".equals(mname) || "scheduleAtFixedRate".equals(mname))
@@ -2361,6 +2562,7 @@ final class ServerEntries implements ClassFileTransformer {
         String desc = h.getDesc();
         if (isUntrackedScheduleOrInvokeAny(mname, desc)
                 || isTimerSchedule(owner, mname, desc)
+                || isXnioDelayedExecute(mname, desc)
                 || isForkJoinTaskSubmission(owner, mname, desc)) {
             return true;
         }
@@ -2824,6 +3026,11 @@ final class ServerEntries implements ClassFileTransformer {
                                 emitUntrackedFlag("untracked-async:forkjoin-task");
                             } else if (isTimerSchedule(owner, mname, desc)) {
                                 emitUntrackedFlag("untracked-async:timer");
+                            } else if (isXnioDelayedExecute(mname, desc)) {
+                                // XNIO I/O-thread timers (XnioIoThread / XnioExecutor.executeAfter and
+                                // executeAtInterval) queue onto an I/O selector thread with no JDK sink
+                                // and no window permit: the task can run after END, so flag it.
+                                emitUntrackedFlag("untracked-async:xnio-execute-after");
                             } else if (isUntrackedScheduleOrInvokeAny(mname, desc)) {
                                 if (!"invokeAny".equals(mname)
                                         && desc.endsWith(")Ljava/util/concurrent/ScheduledFuture;")) {

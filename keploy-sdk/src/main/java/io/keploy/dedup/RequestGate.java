@@ -361,6 +361,56 @@ public final class RequestGate {
         }
     }
 
+    /**
+     * Entry-point guard injected by {@link ServerEntries} into server-owned
+     * executor/scheduler sinks (Jetty's {@code QueuedThreadPool},
+     * {@code ExecutorThreadPool}, {@code ScheduledExecutorScheduler},
+     * {@code TimerScheduler} and XNIO's {@code WorkerThread}) whose queues
+     * bypass JDK sinks or sit in {@code SinkAllowlist.SERVER_POOL_CALLERS}.
+     *
+     * <p>Internal calls from the server's own packages (or already-tracked
+     * {@link Hand} tasks) pass cleanly; any direct, library, or reflective
+     * hand-off from outside those packages contaminates the active window and
+     * latches {@code asyncExecutors=false} so no task can escape silently.
+     *
+     * @param sinkName       exact binary name of the hooked server executor class
+     * @param allowedPrefix1 primary server package prefix allowed to call this sink
+     * @param allowedPrefix2 optional secondary server package prefix (may be {@code null})
+     * @param task           submitted runnable/task (checked for existing {@link Hand} tracking)
+     */
+    public static void onServerExecutorSink(String sinkName, String allowedPrefix1, String allowedPrefix2,
+            Object task) {
+        if (isTrackedDispatchActive() || isTrackedTask(task)) {
+            return;
+        }
+        String caller = SinkAllowlist.firstExternalCallerSkipping(sinkName);
+        boolean allowed = SinkAllowlist.isAllowedServerExecutorCaller(caller, allowedPrefix1, allowedPrefix2);
+        SinkAllowlist.audit("server-exec:" + sinkName, allowed, "caller", null, task, caller);
+        if (allowed) {
+            return;
+        }
+        String target = caller != null ? caller
+                : (task != null ? task.getClass().getName() : "unknown");
+        String reason = "untracked-sink:server-executor:" + sinkName + ":" + target;
+        if (!armed) {
+            noteUnarmedHandOffIfInFlight();
+            noteBackgroundWorkerOutsideWindow(reason, false);
+            return;
+        }
+        Window window = INSIDE.get();
+        JobGate.Attribution job = currentOrExpiredJob(window);
+        if (window == null && job == null) {
+            noteBackgroundWorkerOutsideWindow(reason, true);
+            return;
+        }
+        if (task instanceof Future) {
+            noteTrackedUntrackedAsync(reason, task, false);
+        } else {
+            noteUntrackedAsync(reason, 0L);
+        }
+        KeployDedupAgent.noteObservedUntrackedAsyncLibrary("untracked async server executor (" + reason + ")", true);
+    }
+
     // Lock-free weak identity map from submitted Future -> WeakReference<Hand>,
     // explicitly removed on BOTH Hand.enter() and Hand.finishRelease(), so
     // self-referencing patterns (job.future = exec.submit(job)) can never leak

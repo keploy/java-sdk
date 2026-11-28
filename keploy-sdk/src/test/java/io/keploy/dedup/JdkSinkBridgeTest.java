@@ -1120,4 +1120,458 @@ public class JdkSinkBridgeTest {
         cw.visitEnd();
         return cw.toByteArray();
     }
+
+    @Test
+    public void serverExecutorSinkHooksAllowInternalServerCallersAndFailClosedOnAppLibraryReflectionAndUnreadableLoader()
+            throws Exception {
+        final ServerEntries transformer = new ServerEntries(true);
+        String[][] specs = {
+            {"org/eclipse/jetty/util/thread/QueuedThreadPool", "execute", "(Ljava/lang/Runnable;)V", "org/eclipse/jetty/internal/FakeJettyCaller"},
+            {"org/eclipse/jetty/util/thread/QueuedThreadPool", "tryExecute", "(Ljava/lang/Runnable;)Z", "org/eclipse/jetty/internal/FakeJettyCaller"},
+            {"org/eclipse/jetty/util/thread/MonitoredQueuedThreadPool", "execute", "(Ljava/lang/Runnable;)V", "org/eclipse/jetty/internal/FakeJettyCaller"},
+            {"org/eclipse/jetty/util/thread/ExecutorThreadPool", "execute", "(Ljava/lang/Runnable;)V", "org/eclipse/jetty/internal/FakeJettyCaller"},
+            {"org/eclipse/jetty/util/thread/ExecutorThreadPool", "tryExecute", "(Ljava/lang/Runnable;)Z", "org/eclipse/jetty/internal/FakeJettyCaller"},
+            {"org/eclipse/jetty/util/thread/ReservedThreadExecutor", "execute", "(Ljava/lang/Runnable;)V", "org/eclipse/jetty/internal/FakeJettyCaller"},
+            {"org/eclipse/jetty/util/thread/ReservedThreadExecutor", "tryExecute", "(Ljava/lang/Runnable;)Z", "org/eclipse/jetty/internal/FakeJettyCaller"},
+            {"org/eclipse/jetty/util/thread/TryExecutor$NoTryExecutor", "execute", "(Ljava/lang/Runnable;)V", "org/eclipse/jetty/internal/FakeJettyCaller"},
+            {"org/eclipse/jetty/util/thread/ScheduledExecutorScheduler", "schedule", "(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;", "org/eclipse/jetty/internal/FakeJettyCaller"},
+            {"org/eclipse/jetty/util/thread/TimerScheduler", "schedule", "(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;", "org/eclipse/jetty/internal/FakeJettyCaller"},
+            {"io/undertow/util/PipeliningExecutor", "execute", "(Ljava/lang/Runnable;)V", "io/undertow/internal/FakeUndertowCaller"},
+            {"org/xnio/nio/WorkerThread", "execute", "(Ljava/lang/Runnable;)V", "io/undertow/internal/FakeUndertowCaller"},
+            {"org/xnio/nio/WorkerThread", "executeAfter", "(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;", "org/xnio/internal/FakeXnioCaller"},
+            {"org/xnio/nio/WorkerThread", "executeAtInterval", "(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;", "io/undertow/internal/FakeUndertowCaller"},
+        };
+
+        boolean savedLatch = KeployDedupAgent.observedPreCapturedUntrackedExecutor.get();
+        java.util.Set<String> savedUnhooked = ServerEntries.snapshotUnhookedAsyncDispatchers();
+        try {
+            for (String[] spec : specs) {
+                String sinkInternal = spec[0];
+                String methodName = spec[1];
+                String desc = spec[2];
+                String internalCallerName = spec[3];
+                String sinkFqcn = sinkInternal.replace('/', '.');
+                String callerFqcn = internalCallerName.replace('/', '.');
+
+                byte[] rawSink = generateSyntheticServerExecutorSink(sinkInternal, methodName, desc);
+                byte[] rawCaller = generateSyntheticServerCaller(internalCallerName, sinkInternal, methodName, desc);
+
+                KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+                ServerEntries.setHookStatusForTests(false, false, false, false, false);
+                byte[] transformed = transformer.transform(JdkSinkBridgeTest.class.getClassLoader(), sinkInternal,
+                        null, JdkSinkBridgeTest.class.getProtectionDomain(), rawSink);
+                assertNotNull("server executor sink must instrument " + sinkFqcn + "#" + methodName, transformed);
+                assertFalse("transforming " + sinkFqcn + " must not fail", ServerEntries.hadAsyncHookFailure());
+
+                // Retransform (changedAgain) must be idempotent and never double-hook or fail.
+                byte[] retransformed = transformer.transform(JdkSinkBridgeTest.class.getClassLoader(), sinkInternal,
+                        Object.class, JdkSinkBridgeTest.class.getProtectionDomain(), transformed);
+                assertNotNull("retransforming " + sinkFqcn + " must return bytes", retransformed);
+                assertFalse("retransforming " + sinkFqcn + " must not fail", ServerEntries.hadAsyncHookFailure());
+
+                ClassLoader cl = new ClassLoader(JdkSinkBridgeTest.class.getClassLoader()) {
+                    @Override
+                    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                        byte[] bytes = null;
+                        if (sinkFqcn.equals(name)) {
+                            bytes = transformed;
+                        } else if (callerFqcn.equals(name)) {
+                            bytes = rawCaller;
+                        }
+                        if (bytes != null) {
+                            Class<?> c = findLoadedClass(name);
+                            if (c == null) {
+                                c = defineClass(name, bytes, 0, bytes.length);
+                            }
+                            if (resolve) {
+                                resolveClass(c);
+                            }
+                            return c;
+                        }
+                        return super.loadClass(name, resolve);
+                    }
+                };
+                Class<?> sinkCls = cl.loadClass(sinkFqcn);
+                Class<?> internalCallerCls = cl.loadClass(callerFqcn);
+                Object sinkInst = sinkCls.getDeclaredConstructor().newInstance();
+
+                // 1. Internal server caller inside open window passes cleanly (0 contamination, no latch).
+                RequestGate.disarm();
+                KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+                RequestGate.open("srv-ok-" + methodName, null);
+                Object tok = RequestGate.enter();
+                try {
+                    internalCallerCls.getMethod("call", Object.class, Runnable.class)
+                            .invoke(null, sinkInst, (Runnable) () -> { });
+                } finally {
+                    RequestGate.exit(tok);
+                }
+                RequestGate.WindowOutcome okOutcome = RequestGate.awaitWindow(TimeUnit.MILLISECONDS.toNanos(1000), true);
+                assertTrue("internal caller " + callerFqcn + " -> " + sinkFqcn + "#" + methodName
+                        + " must not contaminate: " + okOutcome.contaminations,
+                        okOutcome.contaminations.isEmpty());
+                assertFalse("internal caller must not latch asyncExecutors=false",
+                        KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+                // 2. Reflective / external caller inside open window contaminates AND latches asyncExecutors=false.
+                KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+                RequestGate.open("srv-ext-" + methodName, null);
+                Object tok2 = RequestGate.enter();
+                try {
+                    if (desc.startsWith("(Ljava/lang/Runnable;)")) {
+                        sinkCls.getMethod(methodName, Runnable.class).invoke(sinkInst, (Runnable) () -> { });
+                    } else {
+                        sinkCls.getMethod(methodName, Runnable.class, long.class, TimeUnit.class)
+                                .invoke(sinkInst, (Runnable) () -> { }, Long.valueOf(10L), TimeUnit.MILLISECONDS);
+                    }
+                } finally {
+                    RequestGate.exit(tok2);
+                }
+                RequestGate.WindowOutcome extOutcome = RequestGate.awaitWindow(TimeUnit.MILLISECONDS.toNanos(1000), true);
+                assertTrue("external/reflective call to " + sinkFqcn + "#" + methodName
+                        + " must contaminate with untracked-sink:server-executor: " + extOutcome.contaminations,
+                        extOutcome.contaminations.toString().contains("untracked-sink:server-executor:" + sinkFqcn + ":"));
+                assertTrue("external/reflective call to " + sinkFqcn + "#" + methodName
+                        + " must latch asyncExecutors=false",
+                        KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+                // 3. External call outside any window latches asyncExecutors=false.
+                KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+                if (desc.startsWith("(Ljava/lang/Runnable;)")) {
+                    sinkCls.getMethod(methodName, Runnable.class).invoke(sinkInst, (Runnable) () -> { });
+                } else {
+                    sinkCls.getMethod(methodName, Runnable.class, long.class, TimeUnit.class)
+                            .invoke(sinkInst, (Runnable) () -> { }, Long.valueOf(10L), TimeUnit.MILLISECONDS);
+                }
+                assertTrue("outside-window call to " + sinkFqcn + "#" + methodName + " must latch asyncExecutors=false",
+                        KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+                // 4. Unreadable loader fails closed (sets hadAsyncHookFailure()).
+                ServerEntries.setHookStatusForTests(false, false, false, false, false);
+                ClassLoader isolated = new ClassLoader(null) { };
+                assertNull("isolated loader cannot access RequestGate for " + sinkFqcn,
+                        transformer.transform(isolated, sinkInternal, null, null, rawSink));
+                assertTrue("inaccessible loader for " + sinkFqcn + " must set hadAsyncHookFailure()",
+                        ServerEntries.hadAsyncHookFailure());
+            }
+        } finally {
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(savedUnhooked);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(savedLatch);
+            RequestGate.disarm();
+        }
+    }
+
+    @Test
+    public void xnioWorkerOverrideVerificationRejectsSubclassesOverridingExecuteOrSubmit() throws Exception {
+        final ServerEntries transformer = new ServerEntries(true);
+        boolean savedLatch = KeployDedupAgent.observedPreCapturedUntrackedExecutor.get();
+        java.util.Set<String> savedUnhooked = ServerEntries.snapshotUnhookedAsyncDispatchers();
+        try {
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            byte[] baseBytes = generateSyntheticAbstractExecutorXnioWorker();
+            byte[] goodSubBytes = generateSyntheticXnioSubclass("org/example/GoodSubWorker", false, false);
+            byte[] badExecBytes = generateSyntheticXnioSubclass("org/example/BadExecSubWorker", true, false);
+            byte[] badSubmitBytes = generateSyntheticXnioSubclass("org/example/BadSubmitSubWorker", false, true);
+
+            ClassLoader holderLoader = new ClassLoader(JdkSinkBridgeTest.class.getClassLoader()) {
+                private byte[] hookedBase;
+
+                @Override
+                protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                    byte[] raw = null;
+                    if ("org.xnio.XnioWorker".equals(name)) {
+                        if (hookedBase == null) {
+                            hookedBase = transformer.transform(this, "org/xnio/XnioWorker", null,
+                                    JdkSinkBridgeTest.class.getProtectionDomain(), baseBytes);
+                        }
+                        raw = hookedBase;
+                    } else if ("org.example.GoodSubWorker".equals(name)) {
+                        raw = goodSubBytes;
+                    } else if ("org.example.BadExecSubWorker".equals(name)) {
+                        raw = badExecBytes;
+                    } else if ("org.example.BadSubmitSubWorker".equals(name)) {
+                        raw = badSubmitBytes;
+                    }
+                    if (raw != null) {
+                        Class<?> c = findLoadedClass(name);
+                        if (c == null) {
+                            c = defineClass(name, raw, 0, raw.length);
+                        }
+                        if (resolve) {
+                            resolveClass(c);
+                        }
+                        return c;
+                    }
+                    return super.loadClass(name, resolve);
+                }
+            };
+
+            Object good = holderLoader.loadClass("org.example.GoodSubWorker").getDeclaredConstructor().newInstance();
+            Object badExec = holderLoader.loadClass("org.example.BadExecSubWorker").getDeclaredConstructor().newInstance();
+            Object badSubmit = holderLoader.loadClass("org.example.BadSubmitSubWorker").getDeclaredConstructor().newInstance();
+
+            assertTrue("non-overriding hooked XnioWorker subclass must be accepted",
+                    ServerEntries.isHookedXnioWorker(good));
+            assertFalse("XnioWorker subclass overriding execute(Runnable) must be rejected",
+                    ServerEntries.isHookedXnioWorker(badExec));
+            assertFalse("XnioWorker subclass overriding submit(Runnable) must be rejected",
+                    ServerEntries.isHookedXnioWorker(badSubmit));
+
+            ServerEntries.setHookStatusForTests(false, false, false, false, true);
+            assertFalse("asyncHookFailed=true must fail closed in isHookedXnioWorker",
+                    ServerEntries.isHookedXnioWorker(good));
+        } finally {
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(savedUnhooked);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(savedLatch);
+            RequestGate.disarm();
+        }
+    }
+
+    @Test
+    public void latchOnCallFailsClosedWhenClassReferencesOnlyUnhookedDispatcherTag7AndLacksTargetMethods() {
+        final ServerEntries transformer = new ServerEntries(true);
+        java.util.Set<String> savedUnhooked = ServerEntries.snapshotUnhookedAsyncDispatchers();
+        try {
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            // Synthetic DefaultPartHttpMessageReader missing read/setBlockingOperationScheduler
+            // whose constant pool contains ONLY a CONSTANT_Class (tag 7) reference to
+            // reactor/core/scheduler/Schedulers (zero tag 10/11 DISPATCH_PRIMITIVE_METHODS refs).
+            ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+            cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC,
+                    "org/springframework/http/codec/multipart/DefaultPartHttpMessageReader",
+                    null, "java/lang/Object", null);
+            MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "other", "()Ljava/lang/Class;", null, null);
+            mv.visitCode();
+            mv.visitLdcInsn(Type.getObjectType("reactor/core/scheduler/Schedulers"));
+            mv.visitInsn(Opcodes.ARETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+            cw.visitEnd();
+
+            byte[] out = transformer.transform(JdkSinkBridgeTest.class.getClassLoader(),
+                    "org/springframework/http/codec/multipart/DefaultPartHttpMessageReader",
+                    null, JdkSinkBridgeTest.class.getProtectionDomain(), cw.toByteArray());
+            assertNull("missing latch methods must return null", out);
+            assertTrue("missing latch methods with tag-7 UNHOOKED_ASYNC_DISPATCHERS ref must set hadAsyncHookFailure()",
+                    ServerEntries.hadAsyncHookFailure());
+        } finally {
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(savedUnhooked);
+        }
+    }
+
+    @Test
+    public void newlyAllowlistedJettyAndSpringBootDispatchClassesHaveVerifiedLoadAndSinkBehaviour() {
+        final ServerEntries transformer = new ServerEntries(true);
+        String[] jettyEntries = {
+            "org/eclipse/jetty/io/ssl/SslConnection$SslEndPoint",
+            "org/eclipse/jetty/io/ssl/SslConnection$SslEndPoint$IncompleteWriteCallback",
+            "org/eclipse/jetty/server/ShutdownService",
+            "org/eclipse/jetty/server/internal/HttpConnection",
+            "org/eclipse/jetty/server/internal/HttpConnection$HttpStreamOverHTTP1",
+            "org/eclipse/jetty/util/thread/SerializedInvoker$Link",
+            "org/eclipse/jetty/util/thread/strategy/AdaptiveExecutionStrategy",
+        };
+        String[] springBootInfraEntries = {
+            "org/springframework/boot/autoconfigure/BackgroundPreinitializer",
+            "org/springframework/boot/jetty/GracefulShutdown",
+            "org/springframework/boot/web/embedded/jetty/GracefulShutdown",
+        };
+        java.util.Set<String> savedUnhooked = ServerEntries.snapshotUnhookedAsyncDispatchers();
+        try {
+            for (String internal : jettyEntries) {
+                String fqcn = internal.replace('/', '.');
+                ServerEntries.setHookStatusForTests(false, false, false, false, false);
+                byte[] synthetic = generateClassReferencingExecutorAndThreadStart(internal);
+                transformer.transform(JdkSinkBridgeTest.class.getClassLoader(), internal, null,
+                        JdkSinkBridgeTest.class.getProtectionDomain(), synthetic);
+                assertFalse("load-time scan must exempt allowlisted Jetty internal class " + fqcn,
+                        ServerEntries.hasUnhookedAsyncDispatcher());
+                assertFalse("Jetty class " + fqcn + " must NOT be allowlisted in SinkAllowlist thread callers",
+                        SinkAllowlist.isAllowlistedThreadStartCaller(fqcn));
+                assertFalse("Jetty class " + fqcn + " must NOT be allowlisted in SinkAllowlist pool callers",
+                        SinkAllowlist.isAllowlistedPoolCaller(fqcn));
+                assertFalse("Jetty class " + fqcn + " must NOT be allowlisted in SinkAllowlist FJP",
+                        SinkAllowlist.isAllowlistedFjpSubmit(null, null, fqcn, null));
+                assertFalse("Jetty class " + fqcn + " must NOT be allowlisted in SinkAllowlist Timer",
+                        SinkAllowlist.isAllowlistedTimerSched(null, null, fqcn, null));
+            }
+            for (String internal : springBootInfraEntries) {
+                String fqcn = internal.replace('/', '.');
+                ServerEntries.setHookStatusForTests(false, false, false, false, false);
+                byte[] synthetic = generateClassReferencingExecutorAndThreadStart(internal);
+                transformer.transform(JdkSinkBridgeTest.class.getClassLoader(), internal, null,
+                        JdkSinkBridgeTest.class.getProtectionDomain(), synthetic);
+                assertFalse("load-time scan must exempt verified Spring Boot infra class " + fqcn,
+                        ServerEntries.hasUnhookedAsyncDispatcher());
+                assertTrue("Spring Boot infra class " + fqcn + " must be allowlisted as INFRA_THREAD_CALLERS",
+                        SinkAllowlist.isAllowlistedThreadStartCaller(fqcn));
+                assertFalse("Spring Boot infra class " + fqcn + " must NOT be allowlisted as pool caller",
+                        SinkAllowlist.isAllowlistedPoolCaller(fqcn));
+                assertFalse("Spring Boot infra class " + fqcn + " must NOT be allowlisted in FJP",
+                        SinkAllowlist.isAllowlistedFjpSubmit(null, null, fqcn, null));
+                assertFalse("Spring Boot infra class " + fqcn + " must NOT be allowlisted in Timer",
+                        SinkAllowlist.isAllowlistedTimerSched(null, null, fqcn, null));
+            }
+        } finally {
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(savedUnhooked);
+        }
+    }
+
+    private static byte[] generateSyntheticServerExecutorSink(String internalName, String methodName, String desc) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, methodName, desc, null, null);
+        mv.visitCode();
+        if (desc.endsWith(")V")) {
+            mv.visitInsn(Opcodes.RETURN);
+        } else if (desc.endsWith(")Z")) {
+            mv.visitInsn(Opcodes.ICONST_1);
+            mv.visitInsn(Opcodes.IRETURN);
+        } else {
+            mv.visitInsn(Opcodes.ACONST_NULL);
+            mv.visitInsn(Opcodes.ARETURN);
+        }
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] generateSyntheticServerCaller(String callerInternal, String sinkInternal,
+            String methodName, String desc) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, callerInternal, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "call",
+                "(Ljava/lang/Object;Ljava/lang/Runnable;)V", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitTypeInsn(Opcodes.CHECKCAST, sinkInternal);
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        if (!desc.startsWith("(Ljava/lang/Runnable;)")) {
+            mv.visitLdcInsn(Long.valueOf(10L));
+            mv.visitFieldInsn(Opcodes.GETSTATIC, "java/util/concurrent/TimeUnit", "MILLISECONDS",
+                    "Ljava/util/concurrent/TimeUnit;");
+        }
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, sinkInternal, methodName, desc, false);
+        if (!desc.endsWith(")V")) {
+            mv.visitInsn(Opcodes.POP);
+        }
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] generateSyntheticAbstractExecutorXnioWorker() {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "org/xnio/XnioWorker", null,
+                "java/util/concurrent/AbstractExecutorService", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/AbstractExecutorService", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor exec = cw.visitMethod(Opcodes.ACC_PUBLIC, "execute", "(Ljava/lang/Runnable;)V", null, null);
+        exec.visitCode();
+        exec.visitInsn(Opcodes.RETURN);
+        exec.visitMaxs(0, 0);
+        exec.visitEnd();
+
+        for (String name : new String[] {"shutdown", "isShutdown", "isTerminated"}) {
+            MethodVisitor m = cw.visitMethod(Opcodes.ACC_PUBLIC, name,
+                    "shutdown".equals(name) ? "()V" : "()Z", null, null);
+            m.visitCode();
+            if ("shutdown".equals(name)) {
+                m.visitInsn(Opcodes.RETURN);
+            } else {
+                m.visitInsn(Opcodes.ICONST_0);
+                m.visitInsn(Opcodes.IRETURN);
+            }
+            m.visitMaxs(0, 0);
+            m.visitEnd();
+        }
+        MethodVisitor sn = cw.visitMethod(Opcodes.ACC_PUBLIC, "shutdownNow", "()Ljava/util/List;", null, null);
+        sn.visitCode();
+        sn.visitInsn(Opcodes.ACONST_NULL);
+        sn.visitInsn(Opcodes.ARETURN);
+        sn.visitMaxs(0, 0);
+        sn.visitEnd();
+
+        MethodVisitor at = cw.visitMethod(Opcodes.ACC_PUBLIC, "awaitTermination",
+                "(JLjava/util/concurrent/TimeUnit;)Z", null, null);
+        at.visitCode();
+        at.visitInsn(Opcodes.ICONST_1);
+        at.visitInsn(Opcodes.IRETURN);
+        at.visitMaxs(0, 0);
+        at.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] generateSyntheticXnioSubclass(String internalName, boolean overrideExecute,
+            boolean overrideSubmit) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, internalName, null, "org/xnio/XnioWorker", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "org/xnio/XnioWorker", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        if (overrideExecute) {
+            MethodVisitor m = cw.visitMethod(Opcodes.ACC_PUBLIC, "execute", "(Ljava/lang/Runnable;)V", null, null);
+            m.visitCode();
+            m.visitInsn(Opcodes.RETURN);
+            m.visitMaxs(0, 0);
+            m.visitEnd();
+        }
+        if (overrideSubmit) {
+            MethodVisitor m = cw.visitMethod(Opcodes.ACC_PUBLIC, "submit",
+                    "(Ljava/lang/Runnable;)Ljava/util/concurrent/Future;", null, null);
+            m.visitCode();
+            m.visitInsn(Opcodes.ACONST_NULL);
+            m.visitInsn(Opcodes.ARETURN);
+            m.visitMaxs(0, 0);
+            m.visitEnd();
+        }
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] generateClassReferencingExecutorAndThreadStart(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "ref",
+                "(Ljava/util/concurrent/Executor;Ljava/lang/Thread;Ljava/lang/Runnable;)V", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitVarInsn(Opcodes.ALOAD, 2);
+        mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/concurrent/Executor", "execute",
+                "(Ljava/lang/Runnable;)V", true);
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Thread", "start", "()V", false);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
 }

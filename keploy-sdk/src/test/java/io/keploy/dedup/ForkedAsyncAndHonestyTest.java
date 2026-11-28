@@ -639,6 +639,33 @@ public class ForkedAsyncAndHonestyTest {
                             cov2.contains("contaminated"));
                 }
             }
+
+            // 3. Reflective escapes into Jetty 9.4 QueuedThreadPool / ScheduledExecutorScheduler
+            //    and Undertow 2.2 XnioIoThread must fail closed (never silent).
+            for (String path : new String[] {"/escape-jetty-qtp-reflect?ms=200", "/escape-jetty-sched-reflect?ms=200"}) {
+                try (ForkedApp app = startFork("jetty", "80", prefixMode, false, null, null)) {
+                    app.runHttpTest("ac/jetty-esc-warm", "/clean");
+                    assertTrue("jetty94 baseline must keep asyncExecutors=true: " + app.lastHello,
+                            parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+                    String covEsc = app.runHttpTest("ac/jetty-esc", path);
+                    assertTrue("jetty94 " + path + " must trip server-executor sink (prefix=" + prefixMode + "): " + covEsc,
+                            covEsc.contains("untracked-sink:server-executor:org.eclipse.jetty.util.thread."));
+                    assertFalse("jetty94 " + path + " must latch asyncExecutors=false: " + app.lastHello,
+                            parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+                }
+            }
+            for (String path : new String[] {"/escape-undertow-io-reflect?ms=200", "/escape-undertow-io-after-reflect?ms=200"}) {
+                try (ForkedApp app = startFork("undertow", "80", prefixMode, false, null, null)) {
+                    app.runHttpTest("ac/ut22-esc-warm", "/clean");
+                    assertTrue("undertow22 baseline must keep asyncExecutors=true: " + app.lastHello,
+                            parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+                    String covEsc = app.runHttpTest("ac/ut22-esc", path);
+                    assertTrue("undertow22 " + path + " must trip server-executor sink (prefix=" + prefixMode + "): " + covEsc,
+                            covEsc.contains("untracked-sink:server-executor:org.xnio.nio.WorkerThread:"));
+                    assertFalse("undertow22 " + path + " must latch asyncExecutors=false: " + app.lastHello,
+                            parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+                }
+            }
         }
     }
 
@@ -890,6 +917,7 @@ public class ForkedAsyncAndHonestyTest {
             String mainSource, boolean checkJettyImmediateEscape, boolean checkUndertowEscapes) throws Exception {
         File srcDir = tmp.newFolder("jk-" + serverName + "-src");
         File outDir = tmp.newFolder("jk-" + serverName + "-classes");
+        File libDir = tmp.newFolder("jk-" + serverName + "-lib");
         File pkgDir = new File(srcDir, pkg.replace('.', '/'));
         assertTrue(pkgDir.mkdirs());
         File tailSrc = new File(pkgDir, "JakartaAsyncTail.java");
@@ -905,7 +933,36 @@ public class ForkedAsyncAndHonestyTest {
         String depsCp = joinDirJars(depsDir);
         javax.tools.JavaCompiler compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
         assertNotNull("JDK compiler required for " + serverName, compiler);
-        int rc = compiler.run(null, null, null, "-cp", depsCp,
+        // Compile a non-app third-party helper into libDir (on -cp, NOT in KEPLOY_JAVA_CLASS_DIRS
+        // and NOT in org.example.*) so ServerEntries never rewrites its call sites.
+        File libPkgDir = new File(srcDir, "com/thirdparty");
+        assertTrue(libPkgDir.mkdirs());
+        File libSrc = new File(libPkgDir, "LibHandOff.java");
+        if (checkJettyImmediateEscape) {
+            Files.write(libSrc.toPath(), (
+                    "package com.thirdparty;\n"
+                    + "import java.util.concurrent.TimeUnit;\n"
+                    + "import org.eclipse.jetty.util.thread.QueuedThreadPool;\n"
+                    + "import org.eclipse.jetty.util.thread.Scheduler;\n"
+                    + "public final class LibHandOff {\n"
+                    + "    public static void execQtp(QueuedThreadPool qtp, Runnable r) { qtp.execute(r); }\n"
+                    + "    public static void sched(Scheduler s, Runnable r, long ms) { s.schedule(r, ms, TimeUnit.MILLISECONDS); }\n"
+                    + "}\n").getBytes(StandardCharsets.UTF_8));
+            assertEquals("compile Jetty LibHandOff", 0, compiler.run(null, null, null,
+                    "-cp", depsCp, "-d", libDir.getAbsolutePath(), libSrc.getAbsolutePath()));
+        } else if (checkUndertowEscapes) {
+            Files.write(libSrc.toPath(), (
+                    "package com.thirdparty;\n"
+                    + "import java.util.concurrent.TimeUnit;\n"
+                    + "import org.xnio.XnioIoThread;\n"
+                    + "public final class LibHandOff {\n"
+                    + "    public static void execIo(XnioIoThread io, Runnable r) { io.execute(r); }\n"
+                    + "    public static void afterIo(XnioIoThread io, Runnable r, long ms) { io.executeAfter(r, ms, TimeUnit.MILLISECONDS); }\n"
+                    + "}\n").getBytes(StandardCharsets.UTF_8));
+            assertEquals("compile Undertow LibHandOff", 0, compiler.run(null, null, null,
+                    "-cp", depsCp, "-d", libDir.getAbsolutePath(), libSrc.getAbsolutePath()));
+        }
+        int rc = compiler.run(null, null, null, "-cp", depsCp + File.pathSeparator + libDir.getAbsolutePath(),
                 "-d", outDir.getAbsolutePath(), tailSrc.getAbsolutePath(), appSrc.getAbsolutePath());
         assertEquals("compile " + mainSimpleName, 0, rc);
 
@@ -915,7 +972,7 @@ public class ForkedAsyncAndHonestyTest {
             String label = serverName + " mode=" + (prefixMode ? "prefix" : "index");
             // (a) Short endWait=80ms: clean requests stay uncontaminated with asyncExecutors=true,
             //     and AsyncContext.start after complete() flags windowCut:true + W2 tail + clean W3 drain.
-            try (ForkedApp app = startJakartaIsolatedFork(serverName, outDir, depsDir, fqcn, "80",
+            try (ForkedApp app = startJakartaIsolatedFork(serverName, outDir, libDir, depsDir, fqcn, "80",
                     prefixMode, null)) {
                 JsonObject hello = parseHello(app.initialHello);
                 assertTrue(label + " must declare windowCut=true: " + app.initialHello,
@@ -953,7 +1010,7 @@ public class ForkedAsyncAndHonestyTest {
             }
 
             // (b) Sufficient endWait=2000ms: AsyncTail lands IN-WINDOW in W1 with zero contamination.
-            try (ForkedApp app = startJakartaIsolatedFork(serverName, outDir, depsDir, fqcn, "2000",
+            try (ForkedApp app = startJakartaIsolatedFork(serverName, outDir, libDir, depsDir, fqcn, "2000",
                     prefixMode, null)) {
                 String cov1 = app.runHttpTest("jk/" + serverName + "-inwin", "/async-after-complete?ms=250");
                 assertFalse(label + " sufficient wait must not cut: " + cov1, cov1.contains("windowCut"));
@@ -972,7 +1029,7 @@ public class ForkedAsyncAndHonestyTest {
 
         // (c) Adversarial escape rows proving zero false removals on Jetty 12 & Undertow 2.3.
         if (checkJettyImmediateEscape) {
-            try (ForkedApp app = startJakartaIsolatedFork(serverName + "-esc", outDir, depsDir, fqcn, "2000",
+            try (ForkedApp app = startJakartaIsolatedFork(serverName + "-esc", outDir, libDir, depsDir, fqcn, "2000",
                     false, null)) {
                 app.runHttpTest("jk/j12-warm", "/clean");
                 assertTrue("Jetty 12 baseline must keep asyncExecutors=true: " + app.lastHello,
@@ -983,11 +1040,31 @@ public class ForkedAsyncAndHonestyTest {
                 assertFalse("Jetty 12 ThreadPool.executeImmediately must latch asyncExecutors=false: "
                         + app.lastHello, parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
             }
+            // Reflective and non-app-library escapes into Jetty 12 QueuedThreadPool & ScheduledExecutorScheduler.
+            for (boolean pm : new boolean[] {true, false}) {
+                for (String path : new String[] {
+                    "/escape-qtp-reflect?ms=200", "/escape-sched-reflect?ms=200",
+                    "/escape-qtp-lib?ms=200", "/escape-sched-lib?ms=200",
+                    "/escape-reserved-try?ms=200"
+                }) {
+                    try (ForkedApp app = startJakartaIsolatedFork(serverName + "-srv-esc", outDir, libDir, depsDir,
+                            fqcn, "80", pm, null)) {
+                        app.runHttpTest("jk/j12-srv-warm", "/clean");
+                        assertTrue("Jetty 12 baseline must keep asyncExecutors=true: " + app.lastHello,
+                                parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+                        String covEsc = app.runHttpTest("jk/j12-srv-esc", path);
+                        assertTrue("Jetty 12 " + path + " must trip server-executor sink (prefix=" + pm + "): " + covEsc,
+                                covEsc.contains("untracked-sink:server-executor:org.eclipse.jetty.util.thread."));
+                        assertFalse("Jetty 12 " + path + " must latch asyncExecutors=false: " + app.lastHello,
+                                parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+                    }
+                }
+            }
         }
         if (checkUndertowEscapes) {
             // (c1) Direct in-window XnioWorker.execute is tracked (2000ms IN-WINDOW cleanly).
-            try (ForkedApp app = startJakartaIsolatedFork(serverName + "-xnio-inwin", outDir, depsDir, fqcn, "2000",
-                    false, null)) {
+            try (ForkedApp app = startJakartaIsolatedFork(serverName + "-xnio-inwin", outDir, libDir, depsDir, fqcn,
+                    "2000", false, null)) {
                 String cov = app.runHttpTest("jk/ut-xnio-inwin", "/xnio-exec?ms=200");
                 assertFalse("in-window XnioWorker.execute must not cut under 2000ms: " + cov,
                         cov.contains("windowCut"));
@@ -997,15 +1074,58 @@ public class ForkedAsyncAndHonestyTest {
                         cov.contains("\"" + tailPath + "\""));
             }
             // (c2) Outside-window XnioWorker.execute at startup must latch asyncExecutors=false.
-            try (ForkedApp app = startJakartaIsolatedFork(serverName + "-xnio-boot", outDir, depsDir, fqcn, "2000",
-                    false, "boot-xnio-outside")) {
+            try (ForkedApp app = startJakartaIsolatedFork(serverName + "-xnio-boot", outDir, libDir, depsDir, fqcn,
+                    "2000", false, "boot-xnio-outside")) {
                 app.runHttpTest("jk/ut-boot-warm", "/clean");
                 assertFalse("outside-window XnioWorker.execute at startup must latch asyncExecutors=false: "
                         + app.lastHello, parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
             }
+            // (c3a) In-window XnioIoThread.executeAfter queues the task on an I/O selector thread
+            //       (no JDK sink, no window permit): it runs after END, so W1 must be flagged and
+            //       the tail must never land silently in a later window, in both modes.
+            for (boolean pm : new boolean[] {true, false}) {
+                try (ForkedApp app = startJakartaIsolatedFork(serverName + "-io-after", outDir, libDir, depsDir, fqcn,
+                        "80", pm, null)) {
+                    app.runHttpTest("jk/ut-io-after-warm", "/clean");
+                    assertTrue("Undertow 2.3 baseline must keep asyncExecutors=true: " + app.lastHello,
+                            parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+                    String cov1 = app.runHttpTest("jk/ut-io-after", "/xnio-io-after?ms=300");
+                    assertFalse("executeAfter tail must not run inside W1: " + cov1,
+                            cov1.contains("\"" + tailPath + "\""));
+                    assertTrue("in-window XnioIoThread.executeAfter must contaminate W1 (prefix=" + pm + "): " + cov1,
+                            cov1.contains("untracked-async:xnio-execute-after")
+                                    || cov1.contains("untracked-sink:server-executor:org.xnio.nio.WorkerThread:"));
+                    String cov2 = app.runHttpTest("jk/ut-io-after-next", "/sleep-clean");
+                    Thread.sleep(500);
+                    String cov3 = app.runHttpTest("jk/ut-io-after-drained", "/clean");
+                    for (String later : new String[] {cov2, cov3}) {
+                        if (later.contains("\"" + tailPath + "\"")) {
+                            assertTrue("a window holding the executeAfter tail must be flagged: " + later,
+                                    later.contains("contaminated") || later.contains("unverified"));
+                        }
+                    }
+                }
+                // (c3b) Reflective and non-app-library hand-offs to XnioIoThread.execute / executeAfter.
+                for (String path : new String[] {
+                    "/escape-io-exec-reflect?ms=200", "/escape-io-after-reflect?ms=200",
+                    "/escape-io-exec-lib?ms=200", "/escape-io-after-lib?ms=200"
+                }) {
+                    try (ForkedApp app = startJakartaIsolatedFork(serverName + "-io-esc", outDir, libDir, depsDir, fqcn,
+                            "80", pm, null)) {
+                        app.runHttpTest("jk/ut-io-esc-warm", "/clean");
+                        assertTrue("Undertow 2.3 baseline must keep asyncExecutors=true: " + app.lastHello,
+                                parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+                        String covEsc = app.runHttpTest("jk/ut-io-esc", path);
+                        assertTrue("Undertow 2.3 " + path + " must trip server-executor sink (prefix=" + pm + "): " + covEsc,
+                                covEsc.contains("untracked-sink:server-executor:org.xnio.nio.WorkerThread:"));
+                        assertFalse("Undertow 2.3 " + path + " must latch asyncExecutors=false: " + app.lastHello,
+                                parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+                    }
+                }
+            }
             // (c3) User-created EnhancedQueueExecutor must STILL fail closed (never allowlisted).
-            try (ForkedApp app = startJakartaIsolatedFork(serverName + "-eqe-escape", outDir, depsDir, fqcn, "2000",
-                    false, null)) {
+            try (ForkedApp app = startJakartaIsolatedFork(serverName + "-eqe-escape", outDir, libDir, depsDir, fqcn,
+                    "2000", false, null)) {
                 app.runHttpTest("jk/ut-eqe-warm", "/clean");
                 assertTrue("Undertow 2.3 baseline must keep asyncExecutors=true: " + app.lastHello,
                         parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
@@ -1037,8 +1157,8 @@ public class ForkedAsyncAndHonestyTest {
         return String.join(File.pathSeparator, paths);
     }
 
-    private ForkedApp startJakartaIsolatedFork(String tag, File classesDir, File depsDir, String mainClass,
-            String endWait, boolean externalJacocoPrefixMode, String extraArg) throws Exception {
+    private ForkedApp startJakartaIsolatedFork(String tag, File classesDir, File extraLibDir, File depsDir,
+            String mainClass, String endWait, boolean externalJacocoPrefixMode, String extraArg) throws Exception {
         ServerSocket collector = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
         collector.setSoTimeout(60000);
         List<String> cmd = new ArrayList<>();
@@ -1052,6 +1172,9 @@ public class ForkedAsyncAndHonestyTest {
         cmd.add("-javaagent:" + sdkJar().getPath());
         List<String> cp = new ArrayList<>();
         cp.add(classesDir.getAbsolutePath());
+        if (extraLibDir != null) {
+            cp.add(extraLibDir.getAbsolutePath());
+        }
         File[] depJars = depsDir.listFiles((d, name) -> name.endsWith(".jar"));
         assertNotNull("no jars in " + depsDir, depJars);
         for (File jar : depJars) {
@@ -1215,6 +1338,40 @@ public class ForkedAsyncAndHonestyTest {
                 + "                if (\"/escape-immediate\".equals(path)) {\n"
                 + "                    ThreadPool.executeImmediately(server.getThreadPool(), () -> JakartaAsyncTail.ran());\n"
                 + "                }\n"
+                + "                if (\"/escape-qtp-reflect\".equals(path)) {\n"
+                + "                    try {\n"
+                + "                        Object qtp = server.getThreadPool();\n"
+                + "                        java.lang.reflect.Method m = qtp.getClass().getMethod(\"execute\", Runnable.class);\n"
+                + "                        m.invoke(qtp, (Runnable) () -> {\n"
+                + "                            try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n"
+                + "                            JakartaAsyncTail.ran();\n"
+                + "                        });\n"
+                + "                    } catch (Exception e) { throw new IOException(e); }\n"
+                + "                }\n"
+                + "                if (\"/escape-sched-reflect\".equals(path)) {\n"
+                + "                    try {\n"
+                + "                        Object sched = ((ServerConnector) server.getConnectors()[0]).getScheduler();\n"
+                + "                        java.lang.reflect.Method m = sched.getClass().getMethod(\"schedule\", Runnable.class, long.class, java.util.concurrent.TimeUnit.class);\n"
+                + "                        m.invoke(sched, (Runnable) () -> JakartaAsyncTail.ran(), Long.valueOf(ms), java.util.concurrent.TimeUnit.MILLISECONDS);\n"
+                + "                    } catch (Exception e) { throw new IOException(e); }\n"
+                + "                }\n"
+                + "                if (\"/escape-qtp-lib\".equals(path)) {\n"
+                + "                    com.thirdparty.LibHandOff.execQtp((org.eclipse.jetty.util.thread.QueuedThreadPool) server.getThreadPool(), () -> {\n"
+                + "                        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n"
+                + "                        JakartaAsyncTail.ran();\n"
+                + "                    });\n"
+                + "                }\n"
+                + "                if (\"/escape-sched-lib\".equals(path)) {\n"
+                + "                    com.thirdparty.LibHandOff.sched(((ServerConnector) server.getConnectors()[0]).getScheduler(), () -> JakartaAsyncTail.ran(), ms);\n"
+                + "                }\n"
+                + "                if (\"/escape-reserved-try\".equals(path)) {\n"
+                + "                    org.eclipse.jetty.util.thread.ReservedThreadExecutor rte = ((org.eclipse.jetty.util.component.Container) server.getThreadPool())\n"
+                + "                            .getBean(org.eclipse.jetty.util.thread.ReservedThreadExecutor.class);\n"
+                + "                    rte.tryExecute(() -> {\n"
+                + "                        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n"
+                + "                        JakartaAsyncTail.ran();\n"
+                + "                    });\n"
+                + "                }\n"
                 + "                byte[] body = \"ok\".getBytes(StandardCharsets.UTF_8);\n"
                 + "                resp.setContentType(\"text/plain\");\n"
                 + "                resp.setContentLength(body.length);\n"
@@ -1282,6 +1439,35 @@ public class ForkedAsyncAndHonestyTest {
                 + "                    try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n"
                 + "                    JakartaAsyncTail.ran();\n"
                 + "                });\n"
+                + "            }\n"
+                + "            if (\"/xnio-io-after\".equals(path)) {\n"
+                + "                WORKER.getIoThread().executeAfter(() -> JakartaAsyncTail.ran(), ms, TimeUnit.MILLISECONDS);\n"
+                + "            }\n"
+                + "            if (\"/escape-io-exec-reflect\".equals(path)) {\n"
+                + "                try {\n"
+                + "                    Object io = WORKER.getIoThread();\n"
+                + "                    java.lang.reflect.Method m = org.xnio.XnioIoThread.class.getMethod(\"execute\", Runnable.class);\n"
+                + "                    m.invoke(io, (Runnable) () -> {\n"
+                + "                        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n"
+                + "                        JakartaAsyncTail.ran();\n"
+                + "                    });\n"
+                + "                } catch (Exception e) { throw new IOException(e); }\n"
+                + "            }\n"
+                + "            if (\"/escape-io-after-reflect\".equals(path)) {\n"
+                + "                try {\n"
+                + "                    Object io = WORKER.getIoThread();\n"
+                + "                    java.lang.reflect.Method m = org.xnio.XnioIoThread.class.getMethod(\"executeAfter\", Runnable.class, long.class, TimeUnit.class);\n"
+                + "                    m.invoke(io, (Runnable) () -> JakartaAsyncTail.ran(), Long.valueOf(ms), TimeUnit.MILLISECONDS);\n"
+                + "                } catch (Exception e) { throw new IOException(e); }\n"
+                + "            }\n"
+                + "            if (\"/escape-io-exec-lib\".equals(path)) {\n"
+                + "                com.thirdparty.LibHandOff.execIo(WORKER.getIoThread(), () -> {\n"
+                + "                    try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n"
+                + "                    JakartaAsyncTail.ran();\n"
+                + "                });\n"
+                + "            }\n"
+                + "            if (\"/escape-io-after-lib\".equals(path)) {\n"
+                + "                com.thirdparty.LibHandOff.afterIo(WORKER.getIoThread(), () -> JakartaAsyncTail.ran(), ms);\n"
                 + "            }\n"
                 + "            if (\"/escape-user-eqe\".equals(path)) {\n"
                 + "                EnhancedQueueExecutor userEqe = new EnhancedQueueExecutor.Builder().setCorePoolSize(1).setMaximumPoolSize(1).build();\n"

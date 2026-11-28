@@ -76,6 +76,9 @@ public final class AsyncHonestyApp {
     private AsyncHonestyApp() {
     }
 
+    private static volatile Server JETTY_SERVER;
+    private static volatile Undertow UNDERTOW_SERVER;
+
     public static void main(String[] args) throws Exception {
         String mode = args[0];
         AutoCloseable server;
@@ -102,6 +105,7 @@ public final class AsyncHonestyApp {
                 SinkFixtures.init(mode.substring("sink-".length()));
             }
             Server jetty = new Server(0);
+            JETTY_SERVER = jetty;
             ServletContextHandler context = new ServletContextHandler();
             ServletHolder holder = new ServletHolder(new AsyncServlet());
             holder.setAsyncSupported(true);
@@ -123,6 +127,7 @@ public final class AsyncHonestyApp {
                     .addHttpListener(0, "127.0.0.1")
                     .setHandler(deployment.start())
                     .build();
+            UNDERTOW_SERVER = undertow;
             undertow.start();
             port = ((InetSocketAddress) undertow.getListenerInfo().get(0).getAddress()).getPort();
             server = undertow::stop;
@@ -348,6 +353,52 @@ public final class AsyncHonestyApp {
             } else if ("/warm-common-pool".equals(path)) {
                 CompletableFuture.supplyAsync(() -> "warm").join();
                 Tail.ran();
+            } else if ("/escape-jetty-qtp-reflect".equals(path)) {
+                try {
+                    Object qtp = JETTY_SERVER.getThreadPool();
+                    Method m = qtp.getClass().getMethod("execute", Runnable.class);
+                    m.invoke(qtp, (Runnable) () -> {
+                        try {
+                            Thread.sleep(ms);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        AsyncTail.ran();
+                    });
+                } catch (Exception e) {
+                    throw new IOException(e);
+                }
+            } else if ("/escape-jetty-sched-reflect".equals(path)) {
+                try {
+                    Object sched = ((ServerConnector) JETTY_SERVER.getConnectors()[0]).getScheduler();
+                    Method m = sched.getClass().getMethod("schedule", Runnable.class, long.class, TimeUnit.class);
+                    m.invoke(sched, (Runnable) () -> AsyncTail.ran(), Long.valueOf(ms), TimeUnit.MILLISECONDS);
+                } catch (Exception e) {
+                    throw new IOException(e);
+                }
+            } else if ("/escape-undertow-io-reflect".equals(path)) {
+                try {
+                    Object io = UNDERTOW_SERVER.getWorker().getIoThread();
+                    Method m = org.xnio.XnioIoThread.class.getMethod("execute", Runnable.class);
+                    m.invoke(io, (Runnable) () -> {
+                        try {
+                            Thread.sleep(ms);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        AsyncTail.ran();
+                    });
+                } catch (Exception e) {
+                    throw new IOException(e);
+                }
+            } else if ("/escape-undertow-io-after-reflect".equals(path)) {
+                try {
+                    Object io = UNDERTOW_SERVER.getWorker().getIoThread();
+                    Method m = org.xnio.XnioIoThread.class.getMethod("executeAfter", Runnable.class, long.class, TimeUnit.class);
+                    m.invoke(io, (Runnable) () -> AsyncTail.ran(), Long.valueOf(ms), TimeUnit.MILLISECONDS);
+                } catch (Exception e) {
+                    throw new IOException(e);
+                }
             } else if ("/untracked-schedule".equals(path)) {
                 SCHED.schedule(() -> AsyncTail.ran(), 1, TimeUnit.MILLISECONDS);
             } else if ("/untracked-thread".equals(path)) {

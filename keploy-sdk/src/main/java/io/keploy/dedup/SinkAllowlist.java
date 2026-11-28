@@ -520,7 +520,23 @@ final class SinkAllowlist {
     }
 
     static String firstExternalCaller() {
-        return firstExternalCaller(false);
+        return firstExternalCaller(false, null);
+    }
+
+    static String firstExternalCaller(final boolean skipVirtualThreadFrames) {
+        return firstExternalCaller(skipVirtualThreadFrames, null);
+    }
+
+    static String firstExternalCallerSkipping(final String skipClassName) {
+        return firstExternalCaller(false, skipClassName);
+    }
+
+    static boolean isAllowedServerExecutorCaller(String caller, String allowedPrefix1, String allowedPrefix2) {
+        if (caller == null) {
+            return false;
+        }
+        return (allowedPrefix1 != null && caller.startsWith(allowedPrefix1))
+                || (allowedPrefix2 != null && caller.startsWith(allowedPrefix2));
     }
 
     // Walks the current thread's stack (lazily via JDK 9+ StackWalker, or via
@@ -531,7 +547,7 @@ final class SinkAllowlist {
     // Reflection (java.lang.reflect.Method.invoke) and MethodHandles are NEVER
     // skipped — they return their own class name, which is NOT in any allowlist,
     // so reflective/MethodHandle dispatch fails closed by construction.
-    static String firstExternalCaller(final boolean skipVirtualThreadFrames) {
+    private static String firstExternalCaller(final boolean skipVirtualThreadFrames, final String skipClassName) {
         if (STACK_WALKER != null && STACK_WALKER_WALK != null && STACK_FRAME_GET_CLASS_NAME != null) {
             try {
                 Function<Stream<?>, String> finder = new Function<Stream<?>, String>() {
@@ -550,7 +566,7 @@ final class SinkAllowlist {
                                         }
                                         return false;
                                     }
-                                    return !isSkippedCallerFrame(cn, skipVirtualThreadFrames);
+                                    return !isSkippedCallerFrame(cn, skipVirtualThreadFrames, skipClassName);
                                 })
                                 .findFirst();
                         return found.orElse(null);
@@ -564,7 +580,7 @@ final class SinkAllowlist {
         StackTraceElement[] frames = Thread.currentThread().getStackTrace();
         for (int i = 1; i < frames.length; i++) {
             String cn = frames[i].getClassName();
-            if (!isSkippedCallerFrame(cn, skipVirtualThreadFrames)) {
+            if (!isSkippedCallerFrame(cn, skipVirtualThreadFrames, skipClassName)) {
                 return cn;
             }
         }
@@ -579,8 +595,9 @@ final class SinkAllowlist {
         }
     }
 
-    private static boolean isSkippedCallerFrame(String cn, boolean skipVirtualThreadFrames) {
-        return "io.keploy.dedup.bootstrap.KeploySinkBridge".equals(cn)
+    private static boolean isSkippedCallerFrame(String cn, boolean skipVirtualThreadFrames, String skipClassName) {
+        return (skipClassName != null && skipClassName.equals(cn))
+                || "io.keploy.dedup.bootstrap.KeploySinkBridge".equals(cn)
                 || "io.keploy.dedup.SinkAllowlist".equals(cn)
                 || "io.keploy.dedup.SinkAllowlist$1".equals(cn)
                 || "io.keploy.dedup.RequestGate".equals(cn)
