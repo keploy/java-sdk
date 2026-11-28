@@ -163,46 +163,54 @@ final class ServerEntries implements ClassFileTransformer {
     // callers pass while app, library, and reflective callers fail closed.
     private static final class ServerExecutorSinkEntry {
         final String sinkName;
-        final String allowedPrefix1;
-        final String allowedPrefix2;
         final Set<String> methods;
+        // null: hook the named methods whose first parameter is the Runnable handed off.
+        // Otherwise: hook only the named methods with exactly this descriptor, which take no
+        // Runnable task (the work is the receiver's own callback), and pass a null task to the gate.
+        final String noTaskDesc;
 
-        ServerExecutorSinkEntry(String sinkName, String allowedPrefix1, String allowedPrefix2, Set<String> methods) {
+        ServerExecutorSinkEntry(String sinkName, Set<String> methods, String noTaskDesc) {
             this.sinkName = sinkName;
-            this.allowedPrefix1 = allowedPrefix1;
-            this.allowedPrefix2 = allowedPrefix2;
             this.methods = methods;
+            this.noTaskDesc = noTaskDesc;
         }
     }
 
     private static final Map<String, ServerExecutorSinkEntry> SERVER_EXECUTOR_SINKS = new HashMap<>();
 
     static {
-        addServerExecutorSink("org/eclipse/jetty/util/thread/QueuedThreadPool",
-                "org.eclipse.jetty.", null, "execute", "tryExecute");
-        addServerExecutorSink("org/eclipse/jetty/util/thread/MonitoredQueuedThreadPool",
-                "org.eclipse.jetty.", null, "execute");
-        addServerExecutorSink("org/eclipse/jetty/util/thread/ExecutorThreadPool",
-                "org.eclipse.jetty.", null, "execute", "tryExecute");
-        addServerExecutorSink("org/eclipse/jetty/util/thread/ReservedThreadExecutor",
-                "org.eclipse.jetty.", null, "execute", "tryExecute");
-        addServerExecutorSink("org/eclipse/jetty/util/thread/TryExecutor$NoTryExecutor",
-                "org.eclipse.jetty.", null, "execute");
-        addServerExecutorSink("org/eclipse/jetty/util/thread/ScheduledExecutorScheduler",
-                "org.eclipse.jetty.", null, "schedule");
-        addServerExecutorSink("org/eclipse/jetty/util/thread/TimerScheduler",
-                "org.eclipse.jetty.", null, "schedule");
-        addServerExecutorSink("io/undertow/util/PipeliningExecutor",
-                "io.undertow.", "org.xnio.", "execute");
-        addServerExecutorSink("org/xnio/nio/WorkerThread",
-                "io.undertow.", "org.xnio.", "execute", "executeAfter", "executeAtInterval");
+        addServerExecutorSink("org/eclipse/jetty/util/thread/QueuedThreadPool", "execute", "tryExecute");
+        addServerExecutorSink("org/eclipse/jetty/util/thread/MonitoredQueuedThreadPool", "execute");
+        addServerExecutorSink("org/eclipse/jetty/util/thread/ExecutorThreadPool", "execute", "tryExecute");
+        addServerExecutorSink("org/eclipse/jetty/util/thread/ReservedThreadExecutor", "execute", "tryExecute");
+        addServerExecutorSink("org/eclipse/jetty/util/thread/TryExecutor$NoTryExecutor", "execute");
+        addServerExecutorSink("org/eclipse/jetty/util/thread/ScheduledExecutorScheduler", "schedule");
+        addServerExecutorSink("org/eclipse/jetty/util/thread/TimerScheduler", "schedule");
+        // Jetty 9.4.57 / 11.0.24 / 12.0.16 / 12.1.15 jetty-io CyclicTimeout.java: public abstract
+        // timer whose schedule(long, TimeUnit) arms a Wakeup on the connector Scheduler that later
+        // invokes the subclass's onTimeoutExpired() on a scheduler thread.
+        SERVER_EXECUTOR_SINKS.put("org/eclipse/jetty/io/CyclicTimeout", new ServerExecutorSinkEntry(
+                "org.eclipse.jetty.io.CyclicTimeout",
+                new HashSet<>(Arrays.asList("schedule")), "(JLjava/util/concurrent/TimeUnit;)Z"));
+        // Jetty 11.0.24 / 12.0.16 / 12.1.15 jetty-io CyclicTimeouts.java: public abstract container
+        // whose schedule(Expirable) delegates to an internal CyclicTimeout$Wakeup and invokes the
+        // subclass's onExpired(Expirable) on a scheduler thread.
+        SERVER_EXECUTOR_SINKS.put("org/eclipse/jetty/io/CyclicTimeouts", new ServerExecutorSinkEntry(
+                "org.eclipse.jetty.io.CyclicTimeouts",
+                new HashSet<>(Arrays.asList("schedule")), "(Lorg/eclipse/jetty/io/CyclicTimeouts$Expirable;)V"));
+        // Jetty 9.4.57 / 11.0.24 / 12.0.16 / 12.1.15 jetty-io IdleTimeout.java: public abstract
+        // timer whose private scheduleIdleTimeout(long) arms IdleTimeout$1 on the Scheduler and
+        // later invokes the subclass's onIdleExpired(TimeoutException) on a scheduler thread.
+        SERVER_EXECUTOR_SINKS.put("org/eclipse/jetty/io/IdleTimeout", new ServerExecutorSinkEntry(
+                "org.eclipse.jetty.io.IdleTimeout",
+                new HashSet<>(Arrays.asList("scheduleIdleTimeout")), "(J)V"));
+        addServerExecutorSink("io/undertow/util/PipeliningExecutor", "execute");
+        addServerExecutorSink("org/xnio/nio/WorkerThread", "execute", "executeAfter", "executeAtInterval");
     }
 
-    private static void addServerExecutorSink(String internalName, String allowedPrefix1, String allowedPrefix2,
-            String... methods) {
+    private static void addServerExecutorSink(String internalName, String... methods) {
         SERVER_EXECUTOR_SINKS.put(internalName, new ServerExecutorSinkEntry(
-                internalName.replace('/', '.'), allowedPrefix1, allowedPrefix2,
-                new HashSet<>(Arrays.asList(methods))));
+                internalName.replace('/', '.'), new HashSet<>(Arrays.asList(methods)), null));
     }
 
     // Classes of servers that are not counted, so that the log can name them
@@ -2093,7 +2101,8 @@ final class ServerEntries implements ClassFileTransformer {
                         || (access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0
                         || !sinkEntry.methods.contains(name)
                         || descriptor == null
-                        || !descriptor.startsWith("(Ljava/lang/Runnable;")) {
+                        || (sinkEntry.noTaskDesc != null ? !sinkEntry.noTaskDesc.equals(descriptor)
+                                : !descriptor.startsWith("(Ljava/lang/Runnable;"))) {
                     return mv;
                 }
                 found[0] = true;
@@ -2106,16 +2115,15 @@ final class ServerEntries implements ClassFileTransformer {
                         if (!injected) {
                             injected = true;
                             super.visitLdcInsn(sinkEntry.sinkName);
-                            super.visitLdcInsn(sinkEntry.allowedPrefix1);
-                            if (sinkEntry.allowedPrefix2 != null) {
-                                super.visitLdcInsn(sinkEntry.allowedPrefix2);
+                            super.visitVarInsn(Opcodes.ALOAD, 0);
+                            if (sinkEntry.noTaskDesc == null) {
+                                super.visitVarInsn(Opcodes.ALOAD, 1);
                             } else {
                                 super.visitInsn(Opcodes.ACONST_NULL);
                             }
-                            super.visitVarInsn(Opcodes.ALOAD, 1);
                             super.visitMethodInsn(Opcodes.INVOKESTATIC, GATE,
                                     "onServerExecutorSink",
-                                    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;)V",
+                                    "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V",
                                     false);
                         }
                     }
@@ -2132,7 +2140,7 @@ final class ServerEntries implements ClassFileTransformer {
 
                     @Override
                     public void visitMaxs(int maxStack, int maxLocals) {
-                        super.visitMaxs(Math.max(maxStack, 4), maxLocals);
+                        super.visitMaxs(Math.max(maxStack, 3), maxLocals);
                     }
                 };
             }

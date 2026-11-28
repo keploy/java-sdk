@@ -363,34 +363,41 @@ public final class RequestGate {
 
     /**
      * Entry-point guard injected by {@link ServerEntries} into server-owned
-     * executor/scheduler sinks (Jetty's {@code QueuedThreadPool},
-     * {@code ExecutorThreadPool}, {@code ScheduledExecutorScheduler},
-     * {@code TimerScheduler} and XNIO's {@code WorkerThread}) whose queues
-     * bypass JDK sinks or sit in {@code SinkAllowlist.SERVER_POOL_CALLERS}.
+     * executor, scheduler, and abstract timeout sinks (Jetty's
+     * {@code QueuedThreadPool}, {@code ExecutorThreadPool},
+     * {@code MonitoredQueuedThreadPool}, {@code ReservedThreadExecutor},
+     * {@code TryExecutor$NoTryExecutor}, {@code ScheduledExecutorScheduler},
+     * {@code TimerScheduler}, {@code CyclicTimeout}, {@code CyclicTimeouts},
+     * {@code IdleTimeout}; Undertow's {@code PipeliningExecutor}; and XNIO's
+     * {@code WorkerThread}) whose queues bypass JDK sinks or sit in
+     * {@code SinkAllowlist.SERVER_POOL_CALLERS}.
      *
-     * <p>Internal calls from the server's own packages (or already-tracked
-     * {@link Hand} tasks) pass cleanly; any direct, library, or reflective
-     * hand-off from outside those packages contaminates the active window and
-     * latches {@code asyncExecutors=false} so no task can escape silently.
+     * <p>Only already-tracked {@link Hand} tasks or exact, cited internal server
+     * caller frames (and exact internal subclasses for Jetty's public abstract
+     * timeout bases) in {@link SinkAllowlist} pass cleanly; any unlisted caller
+     * — including public server forwarding APIs, library callers, or reflective
+     * hand-offs — contaminates the active window and latches
+     * {@code asyncExecutors=false} so no task can escape silently.
      *
-     * @param sinkName       exact binary name of the hooked server executor class
-     * @param allowedPrefix1 primary server package prefix allowed to call this sink
-     * @param allowedPrefix2 optional secondary server package prefix (may be {@code null})
-     * @param task           submitted runnable/task (checked for existing {@link Hand} tracking)
+     * @param sinkName exact binary name of the hooked server executor/timer sink
+     * @param receiver sink instance ({@code this}) used to validate exact
+     *                 internal subclasses for abstract Jetty timeout bases
+     * @param task     submitted runnable/task (checked for existing {@link Hand}
+     *                 tracking), or {@code null} for no-task timer sinks
      */
-    public static void onServerExecutorSink(String sinkName, String allowedPrefix1, String allowedPrefix2,
-            Object task) {
+    public static void onServerExecutorSink(String sinkName, Object receiver, Object task) {
         if (isTrackedDispatchActive() || isTrackedTask(task)) {
             return;
         }
-        String caller = SinkAllowlist.firstExternalCallerSkipping(sinkName);
-        boolean allowed = SinkAllowlist.isAllowedServerExecutorCaller(caller, allowedPrefix1, allowedPrefix2);
-        SinkAllowlist.audit("server-exec:" + sinkName, allowed, "caller", null, task, caller);
+        String callerFrame = SinkAllowlist.firstExternalCallerFrameSkipping(sinkName);
+        boolean allowed = SinkAllowlist.isAllowedServerExecutorCaller(sinkName, callerFrame, receiver, task);
+        SinkAllowlist.audit("server-exec:" + sinkName, allowed, "caller", receiver, task, callerFrame);
         if (allowed) {
             return;
         }
-        String target = caller != null ? caller
-                : (task != null ? task.getClass().getName() : "unknown");
+        String target = callerFrame != null ? callerFrame
+                : (receiver != null ? receiver.getClass().getName()
+                        : (task != null ? task.getClass().getName() : "unknown"));
         String reason = "untracked-sink:server-executor:" + sinkName + ":" + target;
         if (!armed) {
             noteUnarmedHandOffIfInFlight();
@@ -3525,10 +3532,11 @@ public final class RequestGate {
         noteBackgroundWorkerOutsideWindow("untracked-async:executor-outside-window", isArmed);
     }
 
-    private static void noteBackgroundWorkerOutsideWindow(String reason, boolean isArmed) {
+    // Always latches asyncExecutors=false; logAsInfo only chooses INFO vs FINE log level.
+    private static void noteBackgroundWorkerOutsideWindow(String reason, boolean logAsInfo) {
         String label = (reason == null || reason.isEmpty()) ? "background-worker" : reason;
         KeployDedupAgent.noteObservedUntrackedAsyncLibrary(
-                "app background worker/scheduler started outside request window (" + label + ")", isArmed);
+                "app background worker/scheduler started outside request window (" + label + ")", logAsInfo);
     }
 
     private static void recordUntrackedMethodRef(String reason, String target) {
