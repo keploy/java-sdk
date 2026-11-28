@@ -370,6 +370,72 @@
                                     </artifactItems>
                                 </configuration>
                             </execution>
+                            <execution>
+                                <id>copy-jetty11</id>
+                                <phase>generate-test-resources</phase>
+                                <goals>
+                                    <goal>copy</goal>
+                                </goals>
+                                <configuration>
+                                    <skip>${skipTests}</skip>
+                                    <outputDirectory>${project.build.directory}/jetty11</outputDirectory>
+                                    <artifactItems>
+                                        <artifactItem><groupId>org.eclipse.jetty</groupId><artifactId>jetty-servlet</artifactId><version>11.0.24</version></artifactItem>
+                                        <artifactItem><groupId>org.eclipse.jetty</groupId><artifactId>jetty-security</artifactId><version>11.0.24</version></artifactItem>
+                                        <artifactItem><groupId>org.eclipse.jetty</groupId><artifactId>jetty-server</artifactId><version>11.0.24</version></artifactItem>
+                                        <artifactItem><groupId>org.eclipse.jetty</groupId><artifactId>jetty-http</artifactId><version>11.0.24</version></artifactItem>
+                                        <artifactItem><groupId>org.eclipse.jetty</groupId><artifactId>jetty-io</artifactId><version>11.0.24</version></artifactItem>
+                                        <artifactItem><groupId>org.eclipse.jetty</groupId><artifactId>jetty-util</artifactId><version>11.0.24</version></artifactItem>
+                                        <artifactItem><groupId>org.eclipse.jetty.toolchain</groupId><artifactId>jetty-jakarta-servlet-api</artifactId><version>5.0.2</version></artifactItem>
+                                        <artifactItem><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.9</version></artifactItem>
+                                    </artifactItems>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>copy-jetty12</id>
+                                <phase>generate-test-resources</phase>
+                                <goals>
+                                    <goal>copy</goal>
+                                </goals>
+                                <configuration>
+                                    <skip>${skipTests}</skip>
+                                    <outputDirectory>${project.build.directory}/jetty12</outputDirectory>
+                                    <artifactItems>
+                                        <artifactItem><groupId>org.eclipse.jetty.ee10</groupId><artifactId>jetty-ee10-servlet</artifactId><version>12.0.16</version></artifactItem>
+                                        <artifactItem><groupId>org.eclipse.jetty</groupId><artifactId>jetty-security</artifactId><version>12.0.16</version></artifactItem>
+                                        <artifactItem><groupId>org.eclipse.jetty</groupId><artifactId>jetty-session</artifactId><version>12.0.16</version></artifactItem>
+                                        <artifactItem><groupId>org.eclipse.jetty</groupId><artifactId>jetty-server</artifactId><version>12.0.16</version></artifactItem>
+                                        <artifactItem><groupId>org.eclipse.jetty</groupId><artifactId>jetty-http</artifactId><version>12.0.16</version></artifactItem>
+                                        <artifactItem><groupId>org.eclipse.jetty</groupId><artifactId>jetty-io</artifactId><version>12.0.16</version></artifactItem>
+                                        <artifactItem><groupId>org.eclipse.jetty</groupId><artifactId>jetty-util</artifactId><version>12.0.16</version></artifactItem>
+                                        <artifactItem><groupId>jakarta.servlet</groupId><artifactId>jakarta.servlet-api</artifactId><version>6.0.0</version></artifactItem>
+                                        <artifactItem><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.16</version></artifactItem>
+                                    </artifactItems>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>copy-undertow23</id>
+                                <phase>generate-test-resources</phase>
+                                <goals>
+                                    <goal>copy</goal>
+                                </goals>
+                                <configuration>
+                                    <skip>${skipTests}</skip>
+                                    <outputDirectory>${project.build.directory}/undertow23</outputDirectory>
+                                    <artifactItems>
+                                        <artifactItem><groupId>io.undertow</groupId><artifactId>undertow-servlet</artifactId><version>2.3.18.Final</version></artifactItem>
+                                        <artifactItem><groupId>io.undertow</groupId><artifactId>undertow-core</artifactId><version>2.3.18.Final</version></artifactItem>
+                                        <artifactItem><groupId>org.jboss.xnio</groupId><artifactId>xnio-api</artifactId><version>3.8.16.Final</version></artifactItem>
+                                        <artifactItem><groupId>org.jboss.xnio</groupId><artifactId>xnio-nio</artifactId><version>3.8.16.Final</version></artifactItem>
+                                        <artifactItem><groupId>org.jboss.threads</groupId><artifactId>jboss-threads</artifactId><version>3.5.0.Final</version></artifactItem>
+                                        <artifactItem><groupId>org.jboss.logging</groupId><artifactId>jboss-logging</artifactId><version>3.4.3.Final</version></artifactItem>
+                                        <artifactItem><groupId>org.wildfly.common</groupId><artifactId>wildfly-common</artifactId><version>1.5.4.Final</version></artifactItem>
+                                        <artifactItem><groupId>org.wildfly.client</groupId><artifactId>wildfly-client-config</artifactId><version>1.0.1.Final</version></artifactItem>
+                                        <artifactItem><groupId>jakarta.servlet</groupId><artifactId>jakarta.servlet-api</artifactId><version>6.0.0</version></artifactItem>
+                                        <artifactItem><groupId>jakarta.annotation</groupId><artifactId>jakarta.annotation-api</artifactId><version>2.1.1</version></artifactItem>
+                                    </artifactItems>
+                                </configuration>
+                            </execution>
                         </executions>
                     </plugin>
                 </plugins>

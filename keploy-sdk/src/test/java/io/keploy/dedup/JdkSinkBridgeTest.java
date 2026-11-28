@@ -3,7 +3,10 @@ package io.keploy.dedup;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import io.keploy.dedup.bootstrap.KeploySinkBridge;
 import java.lang.reflect.Method;
@@ -19,6 +22,7 @@ import org.junit.Test;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 
 /**
  * Unit tests for {@link KeploySinkBridge} re-entrancy / agent-internal guards
@@ -226,8 +230,11 @@ public class JdkSinkBridgeTest {
                 "com.zaxxer.hikari.pool.HikariPool",
                 "com.mysql.cj.jdbc.AbandonedConnectionCleanupThread",
                 "org.h2.util.MathUtils",
+                "org.springframework.boot.autoconfigure.BackgroundPreinitializer",
                 "org.springframework.boot.autoconfigure.condition.OnClassCondition$ThreadedOutcomesResolver",
                 "org.springframework.boot.autoconfigure.preinitialize.BackgroundPreinitializingApplicationListener",
+                "org.springframework.boot.jetty.GracefulShutdown",
+                "org.springframework.boot.web.embedded.jetty.GracefulShutdown",
                 "org.springframework.boot.tomcat.TomcatWebServer",
                 "org.springframework.boot.tomcat.GracefulShutdown",
                 "org.springframework.boot.web.embedded.tomcat.TomcatWebServer",
@@ -272,8 +279,15 @@ public class JdkSinkBridgeTest {
                 "org.springframework.scheduling.support.DelegatingErrorHandlingRunnable",
                 "org.springframework.scheduling.support.ReschedulingRunnable",
                 "org.xnio.XnioWorker$DefaultThreadPoolExecutor",
+                "org.jboss.threads.EnhancedQueueExecutor",
                 "org.jboss.threads.ManagedThreadPoolExecutor",
                 "org.jboss.threads.JBossThread",
+                "org.eclipse.jetty.util.component.Graceful",
+                "org.eclipse.jetty.util.VirtualThreads",
+                "org.eclipse.jetty.util.thread.ThreadPool",
+                "org.eclipse.jetty.util.thread.Invocable$InvocationType$1",
+                "io.undertow.websockets.jsr.ServerWebSocketContainer",
+                "org.springframework.http.codec.multipart.DefaultPartHttpMessageReader",
                 "sun.nio.ch.AsynchronousChannelGroupImpl",
                 "reactor.core.scheduler.Schedulers",
                 "io.netty.util.concurrent.SingleThreadEventExecutor",
@@ -784,5 +798,326 @@ public class JdkSinkBridgeTest {
             pool.shutdownNow();
             KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(savedLatch);
         }
+    }
+
+    @Test
+    public void xnioWorkerExecuteHookTracksInWindowAndFailsClosedOutsideWindowAndOnUnreadableLoader() throws Exception {
+        final ServerEntries transformer = new ServerEntries(true);
+        final byte[] rawWorker = generateSyntheticXnioWorker();
+        final byte[][] transformed = {null};
+        java.util.Set<String> savedUnhooked = ServerEntries.snapshotUnhookedAsyncDispatchers();
+        ClassLoader cl = new ClassLoader(JdkSinkBridgeTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if ("org.xnio.XnioWorker".equals(name)) {
+                    Class<?> found = findLoadedClass(name);
+                    if (found == null) {
+                        found = findClass(name);
+                    }
+                    if (resolve) {
+                        resolveClass(found);
+                    }
+                    return found;
+                }
+                return super.loadClass(name, resolve);
+            }
+
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (!"org.xnio.XnioWorker".equals(name)) {
+                    throw new ClassNotFoundException(name);
+                }
+                byte[] out = transformer.transform(this, "org/xnio/XnioWorker", null,
+                        JdkSinkBridgeTest.class.getProtectionDomain(), rawWorker);
+                transformed[0] = out;
+                byte[] effective = out != null ? out : rawWorker;
+                return defineClass(name, effective, 0, effective.length);
+            }
+        };
+
+        Class<?> workerCls = cl.loadClass("org.xnio.XnioWorker");
+        assertNotNull("org.xnio.XnioWorker.execute(Runnable) must be instrumented", transformed[0]);
+        assertTrue("transformed XnioWorker must carry keploy$async$execute",
+                ServerEntries.carriesXnioWorkerExecuteChange(transformed[0]));
+
+        boolean savedLatch = KeployDedupAgent.observedPreCapturedUntrackedExecutor.get();
+        KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+        try {
+            // 1. Inside an armed window: execute(r) wraps r in Hand, activates tracked dispatch,
+            //    and keeps window.running == 1 until r completes.
+            RequestGate.open("xnio-unit-1", null);
+            Object reqToken = RequestGate.enter();
+            final AtomicBoolean trackedDuringExecute = new AtomicBoolean(false);
+            final AtomicReference<Runnable> capturedTask = new AtomicReference<>();
+            final AtomicBoolean throwOnExecute = new AtomicBoolean(false);
+            Object worker = workerCls.getDeclaredConstructor(AtomicBoolean.class, AtomicReference.class,
+                    AtomicBoolean.class).newInstance(trackedDuringExecute, capturedTask, throwOnExecute);
+            Method execMethod = workerCls.getMethod("execute", Runnable.class);
+
+            final AtomicBoolean ran = new AtomicBoolean(false);
+            execMethod.invoke(worker, (Runnable) () -> ran.set(true));
+            RequestGate.exit(reqToken);
+
+            assertTrue("tracked dispatch must be active inside XnioWorker.execute in-window",
+                    trackedDuringExecute.get());
+            assertFalse("tracked dispatch must exit cleanly after execute returns",
+                    RequestGate.isTrackedDispatchActive());
+            assertNotNull("task must reach keploy$async$execute", capturedTask.get());
+            assertTrue("task must be wrapped in RequestGate.Hand",
+                    RequestGate.isTrackedTask(capturedTask.get()));
+            assertEquals("window must stay open until XnioWorker task completes",
+                    1, RequestGate.running());
+            capturedTask.get().run();
+            assertTrue("wrapped runnable must execute", ran.get());
+            assertEquals("window must drain once XnioWorker task completes",
+                    0, RequestGate.running());
+
+            // 2. Idempotence: passing an already-wrapped AsyncContext.start task does not double-count.
+            reqToken = RequestGate.enter();
+            Runnable acWrapped = RequestGate.handAsyncContext(() -> { });
+            capturedTask.set(null);
+            trackedDuringExecute.set(false);
+            execMethod.invoke(worker, acWrapped);
+            RequestGate.exit(reqToken);
+            assertSame("already-wrapped Hand must not be double-wrapped", acWrapped, capturedTask.get());
+            assertTrue("already-wrapped Hand must activate tracked dispatch", trackedDuringExecute.get());
+            assertEquals("idempotent dispatch must hold exactly 1 permit", 1, RequestGate.running());
+            capturedTask.get().run();
+            assertEquals("window must drain after idempotent task runs", 0, RequestGate.running());
+
+            // 3. RejectedExecutionException inside keploy$async$execute releases permit & exits tracked dispatch.
+            reqToken = RequestGate.enter();
+            throwOnExecute.set(true);
+            try {
+                execMethod.invoke(worker, (Runnable) () -> { });
+                fail("expected RuntimeException from keploy$async$execute");
+            } catch (java.lang.reflect.InvocationTargetException expected) {
+                assertTrue(expected.getCause() instanceof IllegalStateException);
+            } finally {
+                throwOnExecute.set(false);
+                RequestGate.exit(reqToken);
+            }
+            assertFalse("tracked dispatch must exit on throw", RequestGate.isTrackedDispatchActive());
+            assertEquals("dropped permit must be released on throw", 0, RequestGate.running());
+            RequestGate.await(1000);
+
+            // 4. Armed outside any window: execute(r) latches asyncExecutors=false and does NOT enter tracked dispatch.
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            trackedDuringExecute.set(false);
+            capturedTask.set(null);
+            execMethod.invoke(worker, (Runnable) () -> { });
+            assertFalse("outside-window XnioWorker.execute must NOT enter tracked dispatch",
+                    trackedDuringExecute.get());
+            assertFalse("outside-window XnioWorker.execute must NOT wrap in Hand",
+                    RequestGate.isTrackedTask(capturedTask.get()));
+            assertTrue("outside-window XnioWorker.execute must latch asyncExecutors=false",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+            // 5. Unarmed inside RequestGate.enter() (server request dispatch before collector connects):
+            //    enters tracked dispatch WITHOUT latching asyncExecutors=false; outside RequestGate.enter() latches!
+            RequestGate.disarm();
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            Object unarmedTok = RequestGate.enter();
+            trackedDuringExecute.set(false);
+            try {
+                execMethod.invoke(worker, (Runnable) () -> { });
+            } finally {
+                RequestGate.exit(unarmedTok);
+            }
+            assertTrue("unarmed inside server request must enter tracked dispatch",
+                    trackedDuringExecute.get());
+            assertFalse("unarmed inside server request must NOT latch asyncExecutors=false",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+            trackedDuringExecute.set(false);
+            execMethod.invoke(worker, (Runnable) () -> { });
+            assertFalse("unarmed outside request must NOT enter tracked dispatch",
+                    trackedDuringExecute.get());
+            assertTrue("unarmed outside request must latch asyncExecutors=false",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+            // 6. Fail-closed when loader cannot access RequestGate.
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ClassLoader isolatedLoader = new ClassLoader(null) { };
+            assertNull("isolated loader cannot access RequestGate",
+                    transformer.transform(isolatedLoader, "org/xnio/XnioWorker", null, null, rawWorker));
+            assertTrue("inaccessible XnioWorker loader must set hadAsyncHookFailure()",
+                    ServerEntries.hadAsyncHookFailure());
+        } finally {
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(savedUnhooked);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(savedLatch);
+            RequestGate.disarm();
+        }
+    }
+
+    @Test
+    public void jettyAndUndertowLatchOnCallHooksFailClosedWhenInvoked() throws Exception {
+        final ServerEntries transformer = new ServerEntries(true);
+        String[][] targets = {
+            {"org/eclipse/jetty/util/component/Graceful", "shutdown", "true", "true"},
+            {"org/eclipse/jetty/util/VirtualThreads", "executeOnVirtualThread", "false", "true"},
+            {"org/eclipse/jetty/util/thread/ThreadPool", "executeImmediately", "true", "true"},
+            {"org/eclipse/jetty/util/thread/Invocable$InvocationType$1", "runWithoutBlocking", "false", "false"},
+            {"io/undertow/websockets/jsr/ServerWebSocketContainer", "invokeEndpointMethod", "false", "false"},
+            {"org/springframework/http/codec/multipart/DefaultPartHttpMessageReader", "read", "false", "false"},
+        };
+
+        boolean savedLatch = KeployDedupAgent.observedPreCapturedUntrackedExecutor.get();
+        java.util.Set<String> savedUnhooked = ServerEntries.snapshotUnhookedAsyncDispatchers();
+        try {
+            for (String[] spec : targets) {
+                String internalName = spec[0];
+                String methodName = spec[1];
+                boolean isInterface = Boolean.parseBoolean(spec[2]);
+                boolean isStatic = Boolean.parseBoolean(spec[3]);
+                String fqcn = internalName.replace('/', '.');
+
+                byte[] raw = generateSyntheticLatchTarget(internalName, methodName, isInterface, isStatic);
+                KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+                ServerEntries.setHookStatusForTests(false, false, false, false, false);
+
+                byte[] out = transformer.transform(JdkSinkBridgeTest.class.getClassLoader(), internalName, null,
+                        JdkSinkBridgeTest.class.getProtectionDomain(), raw);
+                assertNotNull("LATCH_ON_CALL must instrument " + fqcn + "#" + methodName, out);
+                assertFalse("loading " + fqcn + " must NOT latch asyncExecutors=false",
+                        KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+                assertFalse("loading " + fqcn + " must NOT record unhooked async dispatcher",
+                        ServerEntries.hasUnhookedAsyncDispatcher());
+
+                ClassLoader loader = new ClassLoader(JdkSinkBridgeTest.class.getClassLoader()) {
+                    @Override
+                    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                        if (fqcn.equals(name)) {
+                            Class<?> c = findLoadedClass(name);
+                            if (c == null) {
+                                c = defineClass(name, out, 0, out.length);
+                            }
+                            if (resolve) {
+                                resolveClass(c);
+                            }
+                            return c;
+                        }
+                        return super.loadClass(name, resolve);
+                    }
+                };
+                Class<?> cls = loader.loadClass(fqcn);
+                RequestGate.open("latch-" + methodName, null);
+                Object tok = RequestGate.enter();
+                try {
+                    Method m = cls.getDeclaredMethod(methodName);
+                    Object inst = isStatic ? null : cls.getDeclaredConstructor().newInstance();
+                    m.invoke(inst);
+                } finally {
+                    RequestGate.exit(tok);
+                }
+                assertTrue("invoking " + fqcn + "#" + methodName + " must latch asyncExecutors=false",
+                        KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+                RequestGate.WindowOutcome outcome = RequestGate.awaitWindow(
+                        TimeUnit.MILLISECONDS.toNanos(1000), true);
+                assertTrue("invoking " + fqcn + "#" + methodName + " in-window must contaminate window: "
+                        + outcome.contaminations, !outcome.contaminations.isEmpty());
+            }
+        } finally {
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(savedUnhooked);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(savedLatch);
+            RequestGate.disarm();
+        }
+    }
+
+    private static byte[] generateSyntheticXnioWorker() {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "org/xnio/XnioWorker", null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL, "trackedOut",
+                "Ljava/util/concurrent/atomic/AtomicBoolean;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL, "taskOut",
+                "Ljava/util/concurrent/atomic/AtomicReference;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL, "shouldThrow",
+                "Ljava/util/concurrent/atomic/AtomicBoolean;", null, null).visitEnd();
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>",
+                "(Ljava/util/concurrent/atomic/AtomicBoolean;Ljava/util/concurrent/atomic/AtomicReference;"
+                        + "Ljava/util/concurrent/atomic/AtomicBoolean;)V",
+                null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitVarInsn(Opcodes.ALOAD, 1);
+        init.visitFieldInsn(Opcodes.PUTFIELD, "org/xnio/XnioWorker", "trackedOut",
+                "Ljava/util/concurrent/atomic/AtomicBoolean;");
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitVarInsn(Opcodes.ALOAD, 2);
+        init.visitFieldInsn(Opcodes.PUTFIELD, "org/xnio/XnioWorker", "taskOut",
+                "Ljava/util/concurrent/atomic/AtomicReference;");
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitVarInsn(Opcodes.ALOAD, 3);
+        init.visitFieldInsn(Opcodes.PUTFIELD, "org/xnio/XnioWorker", "shouldThrow",
+                "Ljava/util/concurrent/atomic/AtomicBoolean;");
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor exec = cw.visitMethod(Opcodes.ACC_PUBLIC, "execute", "(Ljava/lang/Runnable;)V", null, null);
+        exec.visitCode();
+        exec.visitVarInsn(Opcodes.ALOAD, 0);
+        exec.visitFieldInsn(Opcodes.GETFIELD, "org/xnio/XnioWorker", "trackedOut",
+                "Ljava/util/concurrent/atomic/AtomicBoolean;");
+        exec.visitMethodInsn(Opcodes.INVOKESTATIC, Type.getInternalName(JdkSinkBridgeTest.class),
+                "isTrackedDispatchActiveForTest", "()Z", false);
+        exec.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/atomic/AtomicBoolean",
+                "set", "(Z)V", false);
+        exec.visitVarInsn(Opcodes.ALOAD, 0);
+        exec.visitFieldInsn(Opcodes.GETFIELD, "org/xnio/XnioWorker", "taskOut",
+                "Ljava/util/concurrent/atomic/AtomicReference;");
+        exec.visitVarInsn(Opcodes.ALOAD, 1);
+        exec.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/atomic/AtomicReference",
+                "set", "(Ljava/lang/Object;)V", false);
+        org.objectweb.asm.Label noThrow = new org.objectweb.asm.Label();
+        exec.visitVarInsn(Opcodes.ALOAD, 0);
+        exec.visitFieldInsn(Opcodes.GETFIELD, "org/xnio/XnioWorker", "shouldThrow",
+                "Ljava/util/concurrent/atomic/AtomicBoolean;");
+        exec.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/atomic/AtomicBoolean",
+                "get", "()Z", false);
+        exec.visitJumpInsn(Opcodes.IFEQ, noThrow);
+        exec.visitTypeInsn(Opcodes.NEW, "java/lang/IllegalStateException");
+        exec.visitInsn(Opcodes.DUP);
+        exec.visitLdcInsn("rejected");
+        exec.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/IllegalStateException", "<init>",
+                "(Ljava/lang/String;)V", false);
+        exec.visitInsn(Opcodes.ATHROW);
+        exec.visitLabel(noThrow);
+        exec.visitInsn(Opcodes.RETURN);
+        exec.visitMaxs(0, 0);
+        exec.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] generateSyntheticLatchTarget(String internalName, String methodName,
+            boolean isInterface, boolean isStatic) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        int classAccess = isInterface ? (Opcodes.ACC_PUBLIC | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT)
+                : Opcodes.ACC_PUBLIC;
+        cw.visit(Opcodes.V1_8, classAccess, internalName, null, "java/lang/Object", null);
+        if (!isInterface) {
+            MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+            init.visitCode();
+            init.visitVarInsn(Opcodes.ALOAD, 0);
+            init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+            init.visitInsn(Opcodes.RETURN);
+            init.visitMaxs(0, 0);
+            init.visitEnd();
+        }
+        int mAccess = Opcodes.ACC_PUBLIC | (isStatic ? Opcodes.ACC_STATIC : 0);
+        MethodVisitor mv = cw.visitMethod(mAccess, methodName, "()V", null, null);
+        mv.visitCode();
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
     }
 }

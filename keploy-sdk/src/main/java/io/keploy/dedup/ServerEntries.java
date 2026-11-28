@@ -54,6 +54,8 @@ final class ServerEntries implements ClassFileTransformer {
     private static final String JAVAX_ASYNC_CONTEXT = "javax/servlet/AsyncContext";
     private static final String JAKARTA_ASYNC_CONTEXT = "jakarta/servlet/AsyncContext";
     private static final String ASYNC_CONTEXT_START_DESC = "(Ljava/lang/Runnable;)V";
+    private static final String XNIO_WORKER = "org/xnio/XnioWorker";
+    private static final String XNIO_EXECUTE_DESC = "(Ljava/lang/Runnable;)V";
     private static final String RUNNABLE = "Ljava/lang/Runnable;";
     private static final String CALLABLE = "Ljava/util/concurrent/Callable;";
     // The type of the executor a task is for, when a method takes it as an
@@ -126,6 +128,25 @@ final class ServerEntries implements ClassFileTransformer {
                 "caffeine-async-cache", "get", "getAll", "put");
         addLatchOnCall("org/springframework/cache/concurrent/ConcurrentMapCache",
                 "spring-async-cache", "retrieve");
+        // Jetty 11/12 interfaces & helpers loaded on every server startup whose
+        // static dispatch helpers are never invoked during normal HTTP requests;
+        // fail closed immediately on call if any app or container path uses them.
+        addLatchOnCall("org/eclipse/jetty/util/component/Graceful",
+                "jetty-graceful-shutdown", "shutdown");
+        addLatchOnCall("org/eclipse/jetty/util/VirtualThreads",
+                "jetty-virtual-threads", "executeOnVirtualThread");
+        addLatchOnCall("org/eclipse/jetty/util/thread/ThreadPool",
+                "jetty-immediate-executor", "executeImmediately");
+        addLatchOnCall("org/eclipse/jetty/util/thread/Invocable$InvocationType$1",
+                "jetty-invocable-blocking", "runWithoutBlocking");
+        // Undertow JSR-356 WebSocket container auto-loaded by Spring Boot's
+        // Undertow starter even on pure HTTP apps; latch on first WebSocket use.
+        addLatchOnCall("io/undertow/websockets/jsr/ServerWebSocketContainer",
+                "undertow-websocket", "invokeEndpointMethod", "addEndpoint");
+        // Spring Framework 6 reactive multipart reader auto-loaded during Spring
+        // Boot 3 Servlet MVC autoconfig; latch on first reactive multipart call.
+        addLatchOnCall("org/springframework/http/codec/multipart/DefaultPartHttpMessageReader",
+                "spring-reactive-multipart", "read", "setBlockingOperationScheduler");
     }
 
     private static void addLatchOnCall(String className, String label, String... methods) {
@@ -361,6 +382,8 @@ final class ServerEntries implements ClassFileTransformer {
                     "org/eclipse/jetty/io/SelectorManager",
                     "org/eclipse/jetty/io/ssl/SslConnection$DecryptedEndPoint",
                     "org/eclipse/jetty/io/ssl/SslConnection$DecryptedEndPoint$IncompleteWriteCallback",
+                    "org/eclipse/jetty/io/ssl/SslConnection$SslEndPoint",
+                    "org/eclipse/jetty/io/ssl/SslConnection$SslEndPoint$IncompleteWriteCallback",
                     "org/eclipse/jetty/server/AbstractConnector",
                     "org/eclipse/jetty/server/AsyncRequestLogWriter",
                     "org/eclipse/jetty/server/AsyncRequestLogWriter$WriterThread",
@@ -368,14 +391,19 @@ final class ServerEntries implements ClassFileTransformer {
                     "org/eclipse/jetty/server/HttpConnection",
                     "org/eclipse/jetty/server/HttpInput",
                     "org/eclipse/jetty/server/ShutdownMonitor",
+                    "org/eclipse/jetty/server/ShutdownService",
                     "org/eclipse/jetty/server/handler/ShutdownHandler$1",
+                    "org/eclipse/jetty/server/internal/HttpConnection",
+                    "org/eclipse/jetty/server/internal/HttpConnection$HttpStreamOverHTTP1",
                     "org/eclipse/jetty/util/thread/ExecutorThreadPool",
                     "org/eclipse/jetty/util/thread/QueuedThreadPool",
                     "org/eclipse/jetty/util/thread/ReservedThreadExecutor",
                     "org/eclipse/jetty/util/thread/ScheduledExecutorScheduler",
+                    "org/eclipse/jetty/util/thread/SerializedInvoker$Link",
                     "org/eclipse/jetty/util/thread/ShutdownThread",
                     "org/eclipse/jetty/util/thread/TimerScheduler",
                     "org/eclipse/jetty/util/thread/TryExecutor$NoTryExecutor",
+                    "org/eclipse/jetty/util/thread/strategy/AdaptiveExecutionStrategy",
                     "org/eclipse/jetty/util/thread/strategy/EatWhatYouKill",
                     "org/eclipse/jetty/util/thread/strategy/ExecuteProduceConsume",
                     "org/eclipse/jetty/util/thread/strategy/ProduceConsume",
@@ -432,13 +460,16 @@ final class ServerEntries implements ClassFileTransformer {
                     "io/micrometer/core/instrument/HighCardinalityTagsDetector",
                     "org/springframework/beans/factory/support/DefaultListableBeanFactory",
                     "org/springframework/boot/actuate/context/ShutdownEndpoint",
+                    "org/springframework/boot/autoconfigure/BackgroundPreinitializer",
                     "org/springframework/boot/autoconfigure/condition/OnClassCondition$ThreadedOutcomesResolver",
                     "org/springframework/boot/autoconfigure/preinitialize/BackgroundPreinitializingApplicationListener",
                     "org/springframework/boot/autoconfigure/ssl/FileWatcher$WatcherThread",
                     "org/springframework/boot/context/metrics/buffering/BufferingApplicationStartup",
+                    "org/springframework/boot/jetty/GracefulShutdown",
                     "org/springframework/boot/tomcat/GracefulShutdown",
                     "org/springframework/boot/tomcat/TomcatWebServer",
                     "org/springframework/boot/tomcat/TomcatWebServer$1",
+                    "org/springframework/boot/web/embedded/jetty/GracefulShutdown",
                     "org/springframework/boot/web/embedded/tomcat/GracefulShutdown",
                     "org/springframework/boot/web/embedded/tomcat/TomcatWebServer",
                     "org/springframework/boot/web/embedded/tomcat/TomcatWebServer$1",
@@ -474,6 +505,7 @@ final class ServerEntries implements ClassFileTransformer {
     private static final Set<String> SEEN_UNHOOKED_CONSUMERS = new CopyOnWriteArraySet<>();
     private static final Set<String> SEEN_UNHOOKED_ASYNC_DISPATCHERS = new CopyOnWriteArraySet<>();
     private static final Set<String> HOOKED_SPRING_CLASSES = new CopyOnWriteArraySet<>();
+    private static final Map<ClassLoader, Boolean> HOOKED_XNIO_WORKER_LOADERS = new WeakHashMap<>();
     private static volatile boolean serverHookFailed;
     private static volatile boolean listenerHookFailed;
     private static volatile boolean asyncHookFailed;
@@ -714,6 +746,38 @@ final class ServerEntries implements ClassFileTransformer {
         return HOOKED_SPRING_CLASSES.contains(binaryClassName);
     }
 
+    static boolean isHookedXnioWorker(Object receiver) {
+        if (receiver == null || asyncHookFailed) {
+            return false;
+        }
+        Class<?> cls = receiver.getClass();
+        Class<?> xnioBase = null;
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            if ("org.xnio.XnioWorker".equals(c.getName())) {
+                xnioBase = c;
+                break;
+            }
+        }
+        if (xnioBase == null) {
+            return false;
+        }
+        boolean hooked;
+        synchronized (HOOKED_XNIO_WORKER_LOADERS) {
+            hooked = Boolean.TRUE.equals(HOOKED_XNIO_WORKER_LOADERS.get(xnioBase.getClassLoader()));
+        }
+        if (!hooked) {
+            return false;
+        }
+        try {
+            return cls.getMethod("execute", Runnable.class).getDeclaringClass() == xnioBase
+                    && cls.getMethod("submit", Runnable.class).getDeclaringClass() == java.util.concurrent.AbstractExecutorService.class
+                    && cls.getMethod("submit", Runnable.class, Object.class).getDeclaringClass() == java.util.concurrent.AbstractExecutorService.class
+                    && cls.getMethod("submit", java.util.concurrent.Callable.class).getDeclaringClass() == java.util.concurrent.AbstractExecutorService.class;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     static void markSpringExecutorHookedForTests(String binaryClassName) {
         HOOKED_SPRING_CLASSES.add(binaryClassName);
     }
@@ -822,9 +886,12 @@ final class ServerEntries implements ClassFileTransformer {
         if (SPRING_EVENT_MULTICASTER.equals(className)) {
             return hookSpringEventMulticaster(loader, className, classfileBuffer);
         }
+        if (XNIO_WORKER.equals(className)) {
+            return hookXnioWorker(loader, className, protectionDomain, classfileBuffer);
+        }
         LatchEntry latchEntry = LATCH_ON_CALL.get(className);
         if (latchEntry != null) {
-            return hookLatchOnCall(loader, className, classfileBuffer, latchEntry);
+            return hookLatchOnCall(loader, className, protectionDomain, classfileBuffer, latchEntry);
         }
         Entry entry = ENTRIES.get(className);
         if (entry == null) {
@@ -1244,6 +1311,160 @@ final class ServerEntries implements ClassFileTransformer {
         return targetHolder[0] == null ? null : writer.toByteArray();
     }
 
+    private byte[] hookXnioWorker(ClassLoader loader, String className, ProtectionDomain protectionDomain,
+            byte[] classfileBuffer) {
+        String name = className.replace('/', '.');
+        try {
+            if (!canAccessGate(loader, protectionDomain)) {
+                asyncHookFailed = true;
+                LOGGER.log(Level.WARNING, "Keploy dedup cannot hook XnioWorker.execute on " + name
+                        + ": its loader/module cannot access keploy-sdk.jar");
+                return null;
+            }
+            if (carriesXnioWorkerExecuteChange(classfileBuffer)) {
+                synchronized (changed) {
+                    Set<String> names = changed.get(loader);
+                    if (names == null) {
+                        names = new HashSet<>();
+                        changed.put(loader, names);
+                    }
+                    names.add(className);
+                }
+                synchronized (HOOKED_XNIO_WORKER_LOADERS) {
+                    HOOKED_XNIO_WORKER_LOADERS.put(loader, Boolean.TRUE);
+                }
+                return null;
+            }
+            byte[] wrapped = wrapXnioWorkerExecute(classfileBuffer);
+            if (wrapped == null) {
+                asyncHookFailed = true;
+                LOGGER.log(Level.WARNING, "Keploy dedup could not wrap execute(Runnable) on " + name);
+                return null;
+            }
+            synchronized (changed) {
+                Set<String> names = changed.get(loader);
+                if (names == null) {
+                    names = new HashSet<>();
+                    changed.put(loader, names);
+                }
+                names.add(className);
+            }
+            synchronized (HOOKED_XNIO_WORKER_LOADERS) {
+                HOOKED_XNIO_WORKER_LOADERS.put(loader, Boolean.TRUE);
+            }
+            LOGGER.log(Level.INFO, "Keploy dedup counts Undertow XNIO worker tasks (" + name + ")");
+            return wrapped;
+        } catch (Throwable t) {
+            asyncHookFailed = true;
+            LOGGER.log(Level.WARNING, "Keploy dedup could not hook XnioWorker.execute on " + name, t);
+            return null;
+        }
+    }
+
+    static boolean carriesXnioWorkerExecuteChange(byte[] classfile) {
+        final boolean[] carries = {false};
+        new ClassReader(classfile).accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                    String[] exceptions) {
+                if ((ASYNC_RENAMED + "execute").equals(name) && XNIO_EXECUTE_DESC.equals(descriptor)) {
+                    carries[0] = true;
+                }
+                return null;
+            }
+        }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        return carries[0];
+    }
+
+    static byte[] wrapXnioWorkerExecute(byte[] classfile) {
+        ClassReader reader = new ClassReader(classfile);
+        ClassWriter writer = new ClassWriter(reader, 0);
+        final String[] ownerHolder = {null};
+        final int[] versionHolder = {0};
+        final Method[] targetHolder = {null};
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public void visit(int version, int access, String name, String signature, String superName,
+                    String[] interfaces) {
+                versionHolder[0] = version & 0xFFFF;
+                ownerHolder[0] = name;
+                super.visit(version, access, name, signature, superName, interfaces);
+            }
+
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                    String[] exceptions) {
+                if ("execute".equals(name) && XNIO_EXECUTE_DESC.equals(descriptor)
+                        && (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE | Opcodes.ACC_STATIC
+                                | Opcodes.ACC_BRIDGE | Opcodes.ACC_SYNTHETIC)) == 0) {
+                    targetHolder[0] = new Method(access, name, descriptor, signature, exceptions);
+                    int renamedAccess = (access & ~(Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED))
+                            | Opcodes.ACC_PRIVATE | Opcodes.ACC_SYNTHETIC;
+                    return super.visitMethod(renamedAccess, ASYNC_RENAMED + name, descriptor, signature, exceptions);
+                }
+                return super.visitMethod(access, name, descriptor, signature, exceptions);
+            }
+
+            @Override
+            public void visitEnd() {
+                Method method = targetHolder[0];
+                if (method != null) {
+                    int access = method.access & ~Opcodes.ACC_SYNCHRONIZED;
+                    MethodVisitor mv = super.visitMethod(access, method.name, method.descriptor,
+                            method.signature, method.exceptions);
+                    mv.visitCode();
+                    Label start = new Label();
+                    Label end = new Label();
+                    Label thrown = new Label();
+                    mv.visitTryCatchBlock(start, end, thrown, null);
+
+                    // Runnable handed = RequestGate.handXnioWorker(r);
+                    mv.visitVarInsn(Opcodes.ALOAD, 1);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, GATE, "handXnioWorker",
+                            "(Ljava/lang/Runnable;)Ljava/lang/Runnable;", false);
+                    mv.visitVarInsn(Opcodes.ASTORE, 2);
+                    // boolean tracked = RequestGate.enterXnioWorkerDispatch(handed);
+                    mv.visitVarInsn(Opcodes.ALOAD, 2);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, GATE, "enterXnioWorkerDispatch",
+                            "(Ljava/lang/Object;)Z", false);
+                    mv.visitVarInsn(Opcodes.ISTORE, 3);
+                    mv.visitLabel(start);
+                    // this.keploy$async$execute(handed);
+                    mv.visitVarInsn(Opcodes.ALOAD, 0);
+                    mv.visitVarInsn(Opcodes.ALOAD, 2);
+                    mv.visitMethodInsn(Opcodes.INVOKESPECIAL, ownerHolder[0], ASYNC_RENAMED + method.name,
+                            method.descriptor, false);
+                    mv.visitLabel(end);
+                    // RequestGate.exitXnioWorkerDispatch(tracked);
+                    mv.visitVarInsn(Opcodes.ILOAD, 3);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, GATE, "exitXnioWorkerDispatch",
+                            "(Z)V", false);
+                    mv.visitInsn(Opcodes.RETURN);
+
+                    mv.visitLabel(thrown);
+                    if (versionHolder[0] >= Opcodes.V1_6) {
+                        mv.visitFrame(Opcodes.F_FULL, 4,
+                                new Object[] {ownerHolder[0], "java/lang/Runnable", "java/lang/Runnable",
+                                        Opcodes.INTEGER},
+                                1, new Object[] {"java/lang/Throwable"});
+                    }
+                    mv.visitVarInsn(Opcodes.ILOAD, 3);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, GATE, "exitXnioWorkerDispatch",
+                            "(Z)V", false);
+                    mv.visitVarInsn(Opcodes.ALOAD, 2);
+                    mv.visitVarInsn(Opcodes.ALOAD, 1);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, GATE, "dropped",
+                            "(Ljava/lang/Object;Ljava/lang/Object;)V", false);
+                    mv.visitInsn(Opcodes.ATHROW);
+                    mv.visitMaxs(3, 4);
+                    mv.visitEnd();
+                }
+                super.visitEnd();
+            }
+        }, 0);
+        return targetHolder[0] == null ? null : writer.toByteArray();
+    }
+
     private boolean wasRewritten(ClassLoader loader, String className) {
         if (!shouldRewriteExecutorCalls(className)) {
             return false;
@@ -1264,6 +1485,21 @@ final class ServerEntries implements ClassFileTransformer {
             }
             try {
                 return wrapSpringEventMulticaster(classfile);
+            } catch (Throwable t) {
+                asyncHookFailed = true;
+                LOGGER.log(Level.WARNING, "Keploy dedup could not re-hook " + className, t);
+                return null;
+            }
+        }
+        if (XNIO_WORKER.equals(className)) {
+            synchronized (changed) {
+                Set<String> names = changed.get(loader);
+                if (names == null || !names.contains(className)) {
+                    return null;
+                }
+            }
+            try {
+                return carriesXnioWorkerExecuteChange(classfile) ? null : wrapXnioWorkerExecute(classfile);
             } catch (Throwable t) {
                 asyncHookFailed = true;
                 LOGGER.log(Level.WARNING, "Keploy dedup could not re-hook " + className, t);
@@ -1623,14 +1859,14 @@ final class ServerEntries implements ClassFileTransformer {
         return false;
     }
 
-    private byte[] hookLatchOnCall(ClassLoader loader, String className, byte[] classfileBuffer,
-            LatchEntry latchEntry) {
+    private byte[] hookLatchOnCall(ClassLoader loader, String className, ProtectionDomain protectionDomain,
+            byte[] classfileBuffer, LatchEntry latchEntry) {
         String name = className.replace('/', '.');
         try {
-            if (!seesGate(loader)) {
+            if (!canAccessGate(loader, protectionDomain)) {
                 asyncHookFailed = true;
                 LOGGER.log(Level.WARNING, "Keploy dedup cannot hook " + name
-                        + ": its class loader does not see keploy-sdk.jar", (Throwable) null);
+                        + ": its loader/module cannot access keploy-sdk.jar", (Throwable) null);
                 return null;
             }
             byte[] wrapped = wrapLatchOnCall(classfileBuffer, latchEntry);
@@ -1728,7 +1964,12 @@ final class ServerEntries implements ClassFileTransformer {
                     continue;
                 }
                 int tag = reader.readByte(offset - 1);
-                if (tag == 10 || tag == 11) {
+                if (tag == 7) {
+                    String referenced = reader.readUTF8(offset, buf);
+                    if (UNHOOKED_ASYNC_DISPATCHERS.containsKey(referenced)) {
+                        return true;
+                    }
+                } else if (tag == 10 || tag == 11) {
                     String owner = reader.readClass(offset, buf);
                     Set<String> methods = DISPATCH_PRIMITIVE_METHODS.get(owner);
                     if (methods != null) {

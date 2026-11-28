@@ -230,11 +230,20 @@ final class SinkAllowlist {
                     // ThreadedOutcomesResolver evaluates @ConditionalOnClass checks on a
                     // startup thread joined in resolveOutcomes(); never runs user callbacks.
                     "org.springframework.boot.autoconfigure.condition.OnClassCondition$ThreadedOutcomesResolver",
+                    // Spring Boot AutoConfigure 3.4.5 (BackgroundPreinitializer.java:55-120):
+                    // Spring Boot 3.x counterpart of BackgroundPreinitializingApplicationListener;
+                    // spawns one "background-preinit" startup thread warming built-in framework
+                    // initializers and joined on ApplicationReadyEvent/ApplicationFailedEvent.
+                    "org.springframework.boot.autoconfigure.BackgroundPreinitializer",
                     // Spring Boot AutoConfigure 4.2.0
                     // (BackgroundPreinitializingApplicationListener.java:70-98): spawns one
                     // "background-preinit" startup thread warming built-in framework
                     // initializers and joined before startup finishes; never runs user tasks.
                     "org.springframework.boot.autoconfigure.preinitialize.BackgroundPreinitializingApplicationListener",
+                    // Spring Boot Jetty 3.4.5 (GracefulShutdown.java:50-75) & 4.x counterpart:
+                    // spawns one "jetty-shutdown" thread closing Jetty connectors on shutdown.
+                    "org.springframework.boot.jetty.GracefulShutdown",
+                    "org.springframework.boot.web.embedded.jetty.GracefulShutdown",
                     // Spring Boot Tomcat 4.2.0 (TomcatWebServer.java:102-141): spawns one
                     // non-daemon "container-0" await thread calling Tomcat.getServer().await().
                     "org.springframework.boot.tomcat.TomcatWebServer",
