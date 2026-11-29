@@ -7135,6 +7135,221 @@ public class HonestProtocolAndAsyncTest {
         }
     }
 
+    /**
+     * Verifies the Spring Boot 2.7 / Dropwizard 2 async honesty audit:
+     * 1. Verified non-dispatching classes (ConcurrentLruCache, AsyncAppenderBase,
+     *    AsyncAppenderBase$Worker) do not latch asyncExecutors=false on load.
+     * 2. Non-allowlisted classes referencing the same primitives (ConcurrentLinkedDeque.offer,
+     *    BlockingQueue.offer, Thread subclass, ExecutorService.submit) STILL latch on load.
+     * 3. Dropwizard/Metrics/Jersey LATCH_ON_CALL classes stay clean on class load (and
+     *    synchronous HealthCheckRegistry.runHealthChecks() stays clean) while latching
+     *    asyncExecutors=false the moment any hooked async/timer/streaming method is called.
+     */
+    @Test
+    public void testSpringAndDropwizardAuditedAllowlistAndLatchOnCall() throws Exception {
+        ServerEntries entries = new ServerEntries(true);
+        ClassLoader loader = HonestProtocolAndAsyncTest.class.getClassLoader();
+
+        // 1. Audited allowlisted classes stay clean on load.
+        ServerEntries.setHookStatusForTests(false, false, false);
+        assertNull(entries.transform(loader, "org/springframework/util/ConcurrentLruCache", null, null,
+                buildMethodRefClass("org/springframework/util/ConcurrentLruCache", "java/lang/Object",
+                        "java/util/concurrent/ConcurrentLinkedDeque", "offer", "(Ljava/lang/Object;)Z", false)));
+        assertNull(entries.transform(loader, "ch/qos/logback/core/AsyncAppenderBase", null, null,
+                buildMethodRefClass("ch/qos/logback/core/AsyncAppenderBase", "java/lang/Object",
+                        "java/util/concurrent/BlockingQueue", "offer", "(Ljava/lang/Object;)Z", true)));
+        assertNull(entries.transform(loader, "ch/qos/logback/core/AsyncAppenderBase$Worker", null, null,
+                buildMethodRefClass("ch/qos/logback/core/AsyncAppenderBase$Worker", "java/lang/Thread",
+                        "java/lang/Object", "toString", "()Ljava/lang/String;", false)));
+        assertFalse("audited Spring/Logback classes must not latch unhooked async dispatcher",
+                ServerEntries.hasUnhookedAsyncDispatcher());
+        assertFalse("audited Spring/Logback classes must not cause async hook failure",
+                ServerEntries.hadAsyncHookFailure());
+
+        // 2. Non-allowlisted classes using the exact same primitives STILL latch fail-closed.
+        String[][] realDispatchers = {
+                {"com/acme/CustomDequeDispatcher", "java/lang/Object", "java/util/concurrent/ConcurrentLinkedDeque", "offer", "(Ljava/lang/Object;)Z", "false"},
+                {"com/acme/CustomQueueDispatcher", "java/lang/Object", "java/util/concurrent/BlockingQueue", "offer", "(Ljava/lang/Object;)Z", "true"},
+                {"com/acme/CustomWorkerThread", "java/lang/Thread", "java/lang/Object", "toString", "()Ljava/lang/String;", "false"},
+                {"com/acme/CustomPoolSubmitter", "java/lang/Object", "java/util/concurrent/ExecutorService", "submit", "(Ljava/lang/Runnable;)Ljava/util/concurrent/Future;", "true"},
+        };
+        for (String[] row : realDispatchers) {
+            ServerEntries.setHookStatusForTests(false, false, false);
+            entries.transform(loader, row[0], null, null,
+                    buildMethodRefClass(row[0], row[1], row[2], row[3], row[4], Boolean.parseBoolean(row[5])));
+            assertTrue("non-allowlisted dispatcher " + row[0] + " MUST latch asyncExecutors=false",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+        }
+
+        // 3. LATCH_ON_CALL classes stay clean on load (and sync overloads stay clean),
+        //    but latch observedPreCapturedUntrackedExecutor immediately on async invocation.
+        String[][] latchCases = {
+                {"com/codahale/metrics/ScheduledReporter", "start", "()V",
+                        "java/util/concurrent/ScheduledExecutorService", "scheduleWithFixedDelay"},
+                {"com/codahale/metrics/health/AsyncHealthCheckDecorator", "<init>", "()V",
+                        "java/util/concurrent/ScheduledExecutorService", "scheduleAtFixedRate"},
+                {"io/dropwizard/servlets/tasks/LogConfigurationTask", "getTimer", "()V",
+                        "java/util/Timer", "schedule"},
+                {"org/glassfish/jersey/server/ChunkedOutput", "write", "()V",
+                        "java/util/concurrent/BlockingDeque", "add"},
+                {"org/glassfish/jersey/server/internal/JerseyRequestTimeoutHandler", "suspend", "()V",
+                        "java/util/concurrent/ScheduledExecutorService", "schedule"},
+        };
+        for (String[] row : latchCases) {
+            ServerEntries.setHookStatusForTests(false, false, false);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            byte[] raw = buildLatchTargetClass(row[0], row[1], row[2], row[3], row[4]);
+            byte[] transformed = entries.transform(loader, row[0], null, null, raw);
+            assertNotNull("LATCH_ON_CALL must instrument " + row[0] + "." + row[1], transformed);
+            assertFalse(row[0] + " must not latch on class load alone",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+            assertFalse(row[0] + " must not fail async hook", ServerEntries.hadAsyncHookFailure());
+            assertFalse(row[0] + " must not latch before method call",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+            Class<?> defined = defineIsolatedClass(loader, row[0].replace('/', '.'), transformed);
+            Object instance = defined.getDeclaredConstructor().newInstance();
+            if (!"<init>".equals(row[1])) {
+                assertFalse(row[0] + " constructor must not latch before " + row[1],
+                        KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+                defined.getDeclaredMethod(row[1]).invoke(instance);
+            }
+            assertTrue(row[0] + "." + row[1] + " MUST latch asyncExecutors=false when invoked",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+        }
+
+        // 4. HealthCheckRegistry: sync runHealthChecks() stays clean; parallel
+        //    runHealthChecks(ExecutorService) latches asyncExecutors=false.
+        ServerEntries.setHookStatusForTests(false, false, false);
+        KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+        byte[] hcrRaw = buildHealthCheckRegistryStub();
+        byte[] hcrTransformed = entries.transform(loader, "com/codahale/metrics/health/HealthCheckRegistry",
+                null, null, hcrRaw);
+        assertNotNull("LATCH_ON_CALL must instrument HealthCheckRegistry", hcrTransformed);
+        assertFalse("HealthCheckRegistry must not latch on load",
+                ServerEntries.hasUnhookedAsyncDispatcher());
+        assertFalse("HealthCheckRegistry must not fail async hook", ServerEntries.hadAsyncHookFailure());
+
+        Class<?> hcrCls = defineIsolatedClass(loader, "com.codahale.metrics.health.HealthCheckRegistry", hcrTransformed);
+        Object hcr = hcrCls.getDeclaredConstructor().newInstance();
+        hcrCls.getDeclaredMethod("runHealthChecks").invoke(hcr);
+        assertFalse("sync HealthCheckRegistry.runHealthChecks() must stay clean",
+                KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+        hcrCls.getDeclaredMethod("runHealthChecks", ExecutorService.class).invoke(hcr, new Object[]{null});
+        assertTrue("parallel HealthCheckRegistry.runHealthChecks(ExecutorService) MUST latch",
+                KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+    }
+
+    private static byte[] buildMethodRefClass(String internalName, String superName,
+            String refOwner, String refMethod, String refDesc, boolean isInterface) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, internalName, null, superName, null);
+        MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        ctor.visitCode();
+        ctor.visitVarInsn(Opcodes.ALOAD, 0);
+        ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, superName, "<init>", "()V", false);
+        ctor.visitInsn(Opcodes.RETURN);
+        ctor.visitMaxs(1, 1);
+        ctor.visitEnd();
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "trigger",
+                "(L" + refOwner + ";)V", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        if (refDesc.startsWith("(Ljava/lang/Object;)")) {
+            mv.visitInsn(Opcodes.ACONST_NULL);
+        } else if (refDesc.startsWith("(Ljava/lang/Runnable;)")) {
+            mv.visitInsn(Opcodes.ACONST_NULL);
+        }
+        mv.visitMethodInsn(isInterface ? Opcodes.INVOKEINTERFACE : Opcodes.INVOKEVIRTUAL,
+                refOwner, refMethod, refDesc, isInterface);
+        if (!refDesc.endsWith(")V")) {
+            mv.visitInsn(Opcodes.POP);
+        }
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(3, 2);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildLatchTargetClass(String internalName, String methodName, String methodDesc,
+            String refOwner, String refMethod) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        ctor.visitCode();
+        ctor.visitVarInsn(Opcodes.ALOAD, 0);
+        ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        ctor.visitInsn(Opcodes.RETURN);
+        ctor.visitMaxs(1, 1);
+        ctor.visitEnd();
+        if (!"<init>".equals(methodName)) {
+            MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, methodName, methodDesc, null, null);
+            mv.visitCode();
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitMaxs(1, 1);
+            mv.visitEnd();
+        }
+        // Keep a dispatch reference in constant pool to verify LATCH_ON_CALL skips load-time scan.
+        MethodVisitor ref = cw.visitMethod(Opcodes.ACC_PRIVATE, "unusedDispatchRef",
+                "(L" + refOwner + ";)V", null, null);
+        ref.visitCode();
+        ref.visitVarInsn(Opcodes.ALOAD, 1);
+        ref.visitMethodInsn(Opcodes.INVOKEVIRTUAL, refOwner, refMethod, "()V", false);
+        ref.visitInsn(Opcodes.RETURN);
+        ref.visitMaxs(2, 2);
+        ref.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildHealthCheckRegistryStub() {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "com/codahale/metrics/health/HealthCheckRegistry",
+                null, "java/lang/Object", null);
+        MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        ctor.visitCode();
+        ctor.visitVarInsn(Opcodes.ALOAD, 0);
+        ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        ctor.visitInsn(Opcodes.RETURN);
+        ctor.visitMaxs(1, 1);
+        ctor.visitEnd();
+
+        MethodVisitor syncMv = cw.visitMethod(Opcodes.ACC_PUBLIC, "runHealthChecks", "()V", null, null);
+        syncMv.visitCode();
+        syncMv.visitInsn(Opcodes.RETURN);
+        syncMv.visitMaxs(1, 1);
+        syncMv.visitEnd();
+
+        MethodVisitor asyncMv = cw.visitMethod(Opcodes.ACC_PUBLIC, "runHealthChecks",
+                "(Ljava/util/concurrent/ExecutorService;)V", null, null);
+        asyncMv.visitCode();
+        asyncMv.visitInsn(Opcodes.RETURN);
+        asyncMv.visitMaxs(1, 2);
+        asyncMv.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static Class<?> defineIsolatedClass(ClassLoader parent, final String binaryName, final byte[] bytes)
+            throws ClassNotFoundException {
+        return new ClassLoader(parent) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (binaryName.equals(name)) {
+                    Class<?> cls = defineClass(name, bytes, 0, bytes.length);
+                    if (resolve) {
+                        resolveClass(cls);
+                    }
+                    return cls;
+                }
+                return super.loadClass(name, resolve);
+            }
+        }.loadClass(binaryName);
+    }
+
     // Simulates org.jacoco.agent.rt.RT being on the classpath before its
     // premain starts the agent: getAgent() throws IllegalStateException while
     // DeferredRtLoader.agent is null, then returns the live agent once set.

@@ -239,6 +239,7 @@ public class JdkSinkBridgeTest {
                 "org.springframework.boot.tomcat.GracefulShutdown",
                 "org.springframework.boot.web.embedded.tomcat.TomcatWebServer",
                 "org.springframework.boot.web.embedded.tomcat.GracefulShutdown",
+                "ch.qos.logback.core.AsyncAppenderBase",
             };
             assertEquals("exact count of INFRA_THREAD_CALLERS must match reviewed rows",
                     expectedThreadCallers.length, SinkAllowlist.INFRA_THREAD_CALLERS.size());

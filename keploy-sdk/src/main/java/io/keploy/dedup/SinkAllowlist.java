@@ -254,7 +254,12 @@ final class SinkAllowlist {
                     "org.springframework.boot.tomcat.GracefulShutdown",
                     // Spring Boot 2/3 equivalent package for TomcatWebServer / GracefulShutdown.
                     "org.springframework.boot.web.embedded.tomcat.TomcatWebServer",
-                    "org.springframework.boot.web.embedded.tomcat.GracefulShutdown"
+                    "org.springframework.boot.web.embedded.tomcat.GracefulShutdown",
+                    // Logback Core 1.2.x (ch/qos/logback/core/AsyncAppenderBase.java:start):
+                    // Dropwizard's default async logging wrapper spawns its single internal
+                    // AsyncAppenderBase$Worker daemon thread draining blockingQueue of logging
+                    // events into aai.appendLoopOnAppenders only; never runs user Runnables/lambdas.
+                    "ch.qos.logback.core.AsyncAppenderBase"
             )));
 
     static final Set<String> INFRA_POOL_CALLERS = Collections.unmodifiableSet(new HashSet<>(
