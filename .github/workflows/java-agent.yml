@@ -1,10 +1,15 @@
 name: Java Agent
 
 on:
-  # Deliberately unfiltered: the Woodpecker pipeline this replaced ran the
-  # matrix on every pull request regardless of target, and this repo has
-  # several long-lived integration branches that would otherwise get no CI.
+  # Fail-open filter: skip only pull requests whose changes stay entirely
+  # inside the standalone keploy-junit5/ Maven module (tested by
+  # junit5-sdk.yml). Any change to keploy-sdk/, root pom.xml, scripts/,
+  # workflows, or any new top-level path still runs the full matrix on every
+  # pull request regardless of target branch, and every push to main runs
+  # unfiltered.
   pull_request:
+    paths-ignore:
+      - "keploy-junit5/**"
   push:
     branches: [main]
 

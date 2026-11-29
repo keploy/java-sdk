@@ -121,6 +121,13 @@ jobs:
     name: release build, dry run
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    # Derived from all 5 historical runs (41519655995..44957701223,
+    # 2026-11-02..2026-11-21; n=5 successful runs): min 31 s, p50 31 s,
+    # p95 49 s, max 49 s -> 2x p95 = 98 s (1.63 m). Floored at 10 minutes
+    # (max(2x p95, 10 m)) because 5 historical runs are too few to size a
+    # 2-minute bound safely against shared GitHub runner and Maven Central
+    # jitter, while 10 minutes still stops a 6-hour hang with no flake risk.
+    timeout-minutes: 10
     defaults:
       run:
         shell: bash # -eo pipefail: a failed command before a pipe fails the step

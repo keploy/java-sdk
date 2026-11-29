@@ -7,9 +7,6 @@ on:
       - ".github/workflows/junit5-sdk.yml"
   push:
     branches: [main]
-    paths:
-      - "keploy-junit5/**"
-      - ".github/workflows/junit5-sdk.yml"
   # keploy-junit5-release.yml runs these rows and the e2e lane on a release
   # tag before it publishes.
   workflow_call:
@@ -22,6 +19,14 @@ jobs:
   rows:
     name: rows (JDK ${{ matrix.java }}, JUnit ${{ matrix.junit }})
     runs-on: ubuntu-latest
+    # Derived from all 6 historical runs (41519655857..44957704902,
+    # 2026-11-02..2026-11-21; n=17 successful legs across JDK 8/17/21):
+    # min 16 s, p50 25 s, p95 88 s, max 88 s -> 2x p95 = 176 s (2.93 m).
+    # Floored at 10 minutes (max(2x p95, 10 m)) because 6 historical runs are
+    # too few to size a 3-minute bound safely against shared GitHub runner and
+    # Maven Central jitter, while 10 minutes still stops a 6-hour hang with no
+    # flake risk.
+    timeout-minutes: 10
     strategy:
       # One leg failing must not cancel the others: each leg's result is its
       # own.
