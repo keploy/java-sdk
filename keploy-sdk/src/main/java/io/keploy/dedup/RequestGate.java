@@ -216,6 +216,11 @@ public final class RequestGate {
     // for worker growth or SimpleAsyncTaskExecutor).
     private static final ThreadLocal<Integer> TRACKED_DISPATCH_DEPTH = new ThreadLocal<>();
 
+    // Scoped depth > 0 on the current thread while inside an unarmed
+    // RequestGate.enter()..exit() (e.g., an HTTP request arriving on Undertow's
+    // Connectors.executeRootHandler before a collector connects).
+    private static final ThreadLocal<Integer> UNARMED_REQUEST_DEPTH = new ThreadLocal<>();
+
     // Weak identity set of Keploy's own agent-internal pools (e.g. ProbeScan's
     // scan pool) so agent work never false-latches JDK sinks.
     private static final ConcurrentHashMap<WeakIdentityKey, Boolean> AGENT_INTERNAL_POOLS =
@@ -356,6 +361,63 @@ public final class RequestGate {
         }
     }
 
+    /**
+     * Entry-point guard injected by {@link ServerEntries} into server-owned
+     * executor, scheduler, and abstract timeout sinks (Jetty's
+     * {@code QueuedThreadPool}, {@code ExecutorThreadPool},
+     * {@code MonitoredQueuedThreadPool}, {@code ReservedThreadExecutor},
+     * {@code TryExecutor$NoTryExecutor}, {@code ScheduledExecutorScheduler},
+     * {@code TimerScheduler}, {@code CyclicTimeout}, {@code CyclicTimeouts},
+     * {@code IdleTimeout}; Undertow's {@code PipeliningExecutor}; and XNIO's
+     * {@code WorkerThread}) whose queues bypass JDK sinks or sit in
+     * {@code SinkAllowlist.SERVER_POOL_CALLERS}.
+     *
+     * <p>Only already-tracked {@link Hand} tasks or exact, cited internal server
+     * caller frames (and exact internal subclasses for Jetty's public abstract
+     * timeout bases) in {@link SinkAllowlist} pass cleanly; any unlisted caller
+     * — including public server forwarding APIs, library callers, or reflective
+     * hand-offs — contaminates the active window and latches
+     * {@code asyncExecutors=false} so no task can escape silently.
+     *
+     * @param sinkName exact binary name of the hooked server executor/timer sink
+     * @param receiver sink instance ({@code this}) used to validate exact
+     *                 internal subclasses for abstract Jetty timeout bases
+     * @param task     submitted runnable/task (checked for existing {@link Hand}
+     *                 tracking), or {@code null} for no-task timer sinks
+     */
+    public static void onServerExecutorSink(String sinkName, Object receiver, Object task) {
+        if (isTrackedDispatchActive() || isTrackedTask(task)) {
+            return;
+        }
+        String callerFrame = SinkAllowlist.firstExternalCallerFrameSkipping(sinkName);
+        boolean allowed = SinkAllowlist.isAllowedServerExecutorCaller(sinkName, callerFrame, receiver, task);
+        SinkAllowlist.audit("server-exec:" + sinkName, allowed, "caller", receiver, task, callerFrame);
+        if (allowed) {
+            return;
+        }
+        String target = callerFrame != null ? callerFrame
+                : (receiver != null ? receiver.getClass().getName()
+                        : (task != null ? task.getClass().getName() : "unknown"));
+        String reason = "untracked-sink:server-executor:" + sinkName + ":" + target;
+        if (!armed) {
+            noteUnarmedHandOffIfInFlight();
+            noteBackgroundWorkerOutsideWindow(reason, false);
+            return;
+        }
+        Window window = INSIDE.get();
+        JobGate.Attribution job = currentOrExpiredJob(window);
+        if (window == null && job == null) {
+            noteBackgroundWorkerOutsideWindow(reason, true);
+            return;
+        }
+        if (task instanceof Future) {
+            noteTrackedUntrackedAsync(reason, task, false);
+        } else {
+            noteUntrackedAsync(reason, 0L);
+        }
+        KeployDedupAgent.noteObservedUntrackedAsyncLibrary("untracked async server executor (" + reason + ")", true);
+    }
+
     // Lock-free weak identity map from submitted Future -> WeakReference<Hand>,
     // explicitly removed on BOTH Hand.enter() and Hand.finishRelease(), so
     // self-referencing patterns (job.future = exec.submit(job)) can never leak
@@ -432,6 +494,8 @@ public final class RequestGate {
     static Object enterUnarmed() {
         noteUnarmedActivity();
         UNARMED_IN_FLIGHT.increment();
+        Integer cur = UNARMED_REQUEST_DEPTH.get();
+        UNARMED_REQUEST_DEPTH.set(cur == null ? Integer.valueOf(1) : Integer.valueOf(cur.intValue() + 1));
         return UNARMED_TOKEN;
     }
 
@@ -440,7 +504,18 @@ public final class RequestGate {
     }
 
     static void exitUnarmed() {
+        Integer cur = UNARMED_REQUEST_DEPTH.get();
+        if (cur == null || cur.intValue() <= 1) {
+            UNARMED_REQUEST_DEPTH.remove();
+        } else {
+            UNARMED_REQUEST_DEPTH.set(Integer.valueOf(cur.intValue() - 1));
+        }
         UNARMED_IN_FLIGHT.decrement();
+    }
+
+    static boolean isInsideUnarmedRequest() {
+        Integer cur = UNARMED_REQUEST_DEPTH.get();
+        return cur != null && cur.intValue() > 0;
     }
 
     static long unarmedInFlight() {
@@ -619,6 +694,74 @@ public final class RequestGate {
             window.running.incrementAndGet();
         }
         return handed;
+    }
+
+    /**
+     * Wraps a {@link Runnable} dispatched onto Undertow's {@code org.xnio.XnioWorker}
+     * so both Undertow's own I/O-to-worker request dispatch (from hooked
+     * {@code Connectors.executeRootHandler}) and in-request {@code XnioWorker.execute}
+     * calls hold the active request window's permit. Any call outside an active
+     * request window, tracked job, or unarmed server request fails closed by
+     * latching {@code asyncExecutors=false}.
+     *
+     * @param task runnable passed to {@code XnioWorker.execute(Runnable)}
+     * @return wrapped runnable holding the window permit, or {@code task} unchanged
+     */
+    public static Runnable handXnioWorker(Runnable task) {
+        if (task == null) {
+            return null;
+        }
+        if (!armed) {
+            noteUnarmedHandOffIfInFlight();
+            if (!isInsideUnarmedRequest()) {
+                noteBackgroundWorkerOutsideWindow("untracked-async:xnio-worker-outside-window", false);
+            }
+            return task;
+        }
+        if (task instanceof Hand) {
+            return task;
+        }
+        Window window = INSIDE.get();
+        JobGate.Attribution job = currentOrExpiredJob(window);
+        if (window == null && job == null) {
+            noteBackgroundWorkerOutsideWindow("untracked-async:xnio-worker-outside-window", true);
+            return task;
+        }
+        Handed handed = task instanceof Future
+                ? new HandedFuture(window, job, task, false)
+                : new Handed(window, job, task, false);
+        if (window != null) {
+            window.running.incrementAndGet();
+        }
+        return handed;
+    }
+
+    /**
+     * Enters a tracked dispatch scope around {@code XnioWorker.execute} only when
+     * the dispatch carries a proven {@link Hand} permit (or belongs to an unarmed
+     * server request inside {@code Connectors.executeRootHandler}). Outside-window
+     * calls return {@code false} so downstream JDK sinks still fail closed.
+     *
+     * @param handed task returned by {@link #handXnioWorker(Runnable)}
+     * @return {@code true} if a tracked dispatch scope was entered
+     */
+    public static boolean enterXnioWorkerDispatch(Object handed) {
+        if (handed instanceof Hand || (!armed && isInsideUnarmedRequest())) {
+            enterTrackedDispatch();
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Exits the tracked dispatch scope entered by {@link #enterXnioWorkerDispatch(Object)}.
+     *
+     * @param entered value returned by {@link #enterXnioWorkerDispatch(Object)}
+     */
+    public static void exitXnioWorkerDispatch(boolean entered) {
+        if (entered) {
+            exitTrackedDispatch();
+        }
     }
 
     private static JobGate.Attribution currentOrExpiredJob(Window window) {
@@ -3290,7 +3433,9 @@ public final class RequestGate {
         if (!(receiver instanceof Executor)) {
             return;
         }
-        if (OrderedPools.isInlineExecutor(receiver) || OrderedPools.isHookedAndVerifiedSpringExecutor(receiver)) {
+        if (OrderedPools.isInlineExecutor(receiver)
+                || OrderedPools.isHookedAndVerifiedSpringExecutor(receiver)
+                || ServerEntries.isHookedXnioWorker(receiver)) {
             return;
         }
         if (!armed) {
@@ -3319,7 +3464,9 @@ public final class RequestGate {
                 && !OrderedPools.isSpringAsyncTaskExecutor(receiver)) {
             return;
         }
-        if (OrderedPools.isInlineExecutor(receiver) || OrderedPools.isHookedAndVerifiedSpringExecutor(receiver)) {
+        if (OrderedPools.isInlineExecutor(receiver)
+                || OrderedPools.isHookedAndVerifiedSpringExecutor(receiver)
+                || ServerEntries.isHookedXnioWorker(receiver)) {
             return;
         }
         if (!armed) {
@@ -3385,10 +3532,11 @@ public final class RequestGate {
         noteBackgroundWorkerOutsideWindow("untracked-async:executor-outside-window", isArmed);
     }
 
-    private static void noteBackgroundWorkerOutsideWindow(String reason, boolean isArmed) {
+    // Always latches asyncExecutors=false; logAsInfo only chooses INFO vs FINE log level.
+    private static void noteBackgroundWorkerOutsideWindow(String reason, boolean logAsInfo) {
         String label = (reason == null || reason.isEmpty()) ? "background-worker" : reason;
         KeployDedupAgent.noteObservedUntrackedAsyncLibrary(
-                "app background worker/scheduler started outside request window (" + label + ")", isArmed);
+                "app background worker/scheduler started outside request window (" + label + ")", logAsInfo);
     }
 
     private static void recordUntrackedMethodRef(String reason, String target) {
@@ -3419,7 +3567,9 @@ public final class RequestGate {
         if (!(receiver instanceof Executor)) {
             return;
         }
-        if (OrderedPools.isInlineExecutor(receiver) || OrderedPools.isHookedAndVerifiedSpringExecutor(receiver)) {
+        if (OrderedPools.isInlineExecutor(receiver)
+                || OrderedPools.isHookedAndVerifiedSpringExecutor(receiver)
+                || ServerEntries.isHookedXnioWorker(receiver)) {
             return;
         }
         String name = receiver.getClass().getName();
@@ -3444,7 +3594,9 @@ public final class RequestGate {
                 && !OrderedPools.isSpringAsyncTaskExecutor(receiver)) {
             return;
         }
-        if (OrderedPools.isInlineExecutor(receiver) || OrderedPools.isHookedAndVerifiedSpringExecutor(receiver)) {
+        if (OrderedPools.isInlineExecutor(receiver)
+                || OrderedPools.isHookedAndVerifiedSpringExecutor(receiver)
+                || ServerEntries.isHookedXnioWorker(receiver)) {
             return;
         }
         String name = receiver.getClass().getName();

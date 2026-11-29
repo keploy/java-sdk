@@ -20,10 +20,11 @@ jobs:
     name: JDK ${{ matrix.java-version }}
     runs-on: ubuntu-latest
     # A hung step would otherwise hold its runner for GitHub's default of
-    # 6 hours. The steps below take about 2 minutes on 4 CPUs with an empty
-    # Maven cache, and the smoke stops its own Tomcat case after 180 s, so a
-    # run that reaches 10 minutes is stuck, not slow.
-    timeout-minutes: 10
+    # 6 hours. The full matrix (including forked Jetty 9.4/11/12.0/12.1 and
+    # Undertow 2.3 honesty suites plus the 180 s smoke test) runs ~7-10 minutes
+    # on 4 CPUs and up to ~12 minutes with additional forked suites, so 20
+    # minutes gives headroom without letting a truly stuck job linger.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
