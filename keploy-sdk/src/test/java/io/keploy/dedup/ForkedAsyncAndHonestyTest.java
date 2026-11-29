@@ -896,26 +896,34 @@ public class ForkedAsyncAndHonestyTest {
         }
     }
 
-    @Test(timeout = 600000)
+    @Test(timeout = 900000)
     public void forkedJakartaJetty11Jetty12AndUndertow23DedupSafelyAndFailClosedOnEscapes() throws Exception {
         // Spring Boot 3/4 Jakarta Servlet rows: Jetty 11.0.24, Jetty 12.0.16 (ee10),
-        // and Undertow 2.3.18 staged by the JDK 17+ Maven profile (skipped cleanly on JDK 8/11).
+        // Jetty 12.1.15 (ee11), and Undertow 2.3.18 staged by the JDK 17+ Maven profile
+        // (skipped cleanly on JDK 8/11).
         File jetty11Dir = new File("target/jetty11");
         File jetty12Dir = new File("target/jetty12");
+        File jetty121Dir = new File("target/jetty121");
         File undertow23Dir = new File("target/undertow23");
-        org.junit.Assume.assumeTrue("Jakarta Jetty 11/12 & Undertow 2.3 rows require JDK 17+ profile",
-                hasJars(jetty11Dir) && hasJars(jetty12Dir) && hasJars(undertow23Dir));
+        org.junit.Assume.assumeTrue("Jakarta Jetty 11/12/12.1 & Undertow 2.3 rows require JDK 17+ profile",
+                hasJars(jetty11Dir) && hasJars(jetty12Dir) && hasJars(jetty121Dir) && hasJars(undertow23Dir));
 
         // 1. Jetty 11.0.24: asyncExecutors=true, windowCut=true, clean dedup, AsyncContext.start 80ms/2000ms.
         verifyJakartaServerFork("jetty11", jetty11Dir, "org.example.jkj11", "JakartaJetty11App",
                 buildJakartaJetty11Source(), false, false);
 
         // 2. Jetty 12.0.16 (ee10): asyncExecutors=true, windowCut=true, clean dedup, AsyncContext.start 80ms/2000ms,
-        //    AND adversarial escape via ThreadPool.executeImmediately fails closed.
+        //    AsyncContext.dispatch (Callable/DeferredResult), AND adversarial escapes fail closed.
         verifyJakartaServerFork("jetty12", jetty12Dir, "org.example.jkj12", "JakartaJetty12App",
-                buildJakartaJetty12Source(), true, false);
+                buildJakartaJetty12Source("org.example.jkj12", "ee10"), true, false);
 
-        // 3. Undertow 2.3.18: asyncExecutors=true, windowCut=true, clean dedup (0 contamination despite lazy
+        // 3. Jetty 12.1.15 (ee11, Spring Boot 4 on Jetty): asyncExecutors=true, windowCut=true, clean dedup,
+        //    AsyncContext.start 80ms/2000ms, AsyncContext.dispatch (Callable/DeferredResult via ee11
+        //    ServletChannelState#scheduleDispatch + VirtualThreads#execute), AND adversarial escapes fail closed.
+        verifyJakartaServerFork("jetty121", jetty121Dir, "org.example.jkj121", "JakartaJetty12App",
+                buildJakartaJetty12Source("org.example.jkj121", "ee11"), true, false);
+
+        // 4. Undertow 2.3.18: asyncExecutors=true, windowCut=true, clean dedup (0 contamination despite lazy
         //    XNIO-1 task-* worker spawn), AsyncContext.start 80ms/2000ms, AND adversarial escapes:
         //    - in-window XnioWorker.execute is tracked (no silent leak)
         //    - outside-window XnioWorker.execute latches asyncExecutors=false
@@ -1371,16 +1379,16 @@ public class ForkedAsyncAndHonestyTest {
                 + "}\n";
     }
 
-    private static String buildJakartaJetty12Source() {
-        return "package org.example.jkj12;\n"
+    private static String buildJakartaJetty12Source(String pkg, String eePkg) {
+        return "package " + pkg + ";\n"
                 + "import jakarta.servlet.AsyncContext;\n"
                 + "import jakarta.servlet.http.HttpServlet;\n"
                 + "import jakarta.servlet.http.HttpServletRequest;\n"
                 + "import jakarta.servlet.http.HttpServletResponse;\n"
                 + "import java.io.IOException;\n"
                 + "import java.nio.charset.StandardCharsets;\n"
-                + "import org.eclipse.jetty.ee10.servlet.ServletContextHandler;\n"
-                + "import org.eclipse.jetty.ee10.servlet.ServletHolder;\n"
+                + "import org.eclipse.jetty." + eePkg + ".servlet.ServletContextHandler;\n"
+                + "import org.eclipse.jetty." + eePkg + ".servlet.ServletHolder;\n"
                 + "import org.eclipse.jetty.server.Server;\n"
                 + "import org.eclipse.jetty.server.ServerConnector;\n"
                 + "import org.eclipse.jetty.util.thread.ThreadPool;\n"

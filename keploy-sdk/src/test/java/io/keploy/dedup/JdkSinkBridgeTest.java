@@ -1632,6 +1632,43 @@ public class JdkSinkBridgeTest {
                                 "org.eclipse.jetty.io.AbstractEndPoint#onOpen", appSsl.getDecryptedEndPoint()));
             }
 
+            // Even if app code grabs a started ServerConnector's REAL ManagedSelector (reachable via
+            // public ContainerLifeCycle.getBeans) and passes it to new SocketChannelEndPoint(...) with
+            // either a null key or a SelectionKey registered on a foreign NIO Selector, IdleTimeout
+            // MUST fail closed because selectionKey.channel()/_selector ownership does not match.
+            org.eclipse.jetty.server.Server realServer = new org.eclipse.jetty.server.Server(0);
+            try {
+                realServer.start();
+                org.eclipse.jetty.server.ServerConnector realConnector =
+                        (org.eclipse.jetty.server.ServerConnector) realServer.getConnectors()[0];
+                java.util.Collection<org.eclipse.jetty.io.ManagedSelector> realSelectors =
+                        realConnector.getSelectorManager().getBeans(org.eclipse.jetty.io.ManagedSelector.class);
+                assertFalse("started ServerConnector must expose at least one ManagedSelector", realSelectors.isEmpty());
+                org.eclipse.jetty.io.ManagedSelector realManagedSelector = realSelectors.iterator().next();
+                try (java.nio.channels.SocketChannel appChannel = java.nio.channels.SocketChannel.open();
+                        java.nio.channels.Selector foreignSelector = java.nio.channels.Selector.open()) {
+                    appChannel.configureBlocking(false);
+                    java.nio.channels.SelectionKey foreignKey =
+                            appChannel.register(foreignSelector, java.nio.channels.SelectionKey.OP_CONNECT);
+                    org.eclipse.jetty.io.SocketChannelEndPoint epNullKey =
+                            new org.eclipse.jetty.io.SocketChannelEndPoint(
+                                    appChannel, realManagedSelector, null, realConnector.getScheduler());
+                    assertFalse("app-built SocketChannelEndPoint with real ManagedSelector and null key must fail closed",
+                            SinkAllowlist.isAllowedServerExecutorCaller(
+                                    "org.eclipse.jetty.io.IdleTimeout",
+                                    "org.eclipse.jetty.io.AbstractEndPoint#onOpen", epNullKey));
+                    org.eclipse.jetty.io.SocketChannelEndPoint epForeignKey =
+                            new org.eclipse.jetty.io.SocketChannelEndPoint(
+                                    appChannel, realManagedSelector, foreignKey, realConnector.getScheduler());
+                    assertFalse("app-built SocketChannelEndPoint with real ManagedSelector and foreign SelectionKey must fail closed",
+                            SinkAllowlist.isAllowedServerExecutorCaller(
+                                    "org.eclipse.jetty.io.IdleTimeout",
+                                    "org.eclipse.jetty.io.AbstractEndPoint#onOpen", epForeignKey));
+                }
+            } finally {
+                realServer.stop();
+            }
+
             // Subclassed ServerConnector must fail closed on BOTH AbstractConnector#doStart (Acceptor)
             // and ManagedSelector/EatWhatYouKill owner walks (even though connector != null).
             org.eclipse.jetty.server.Server dummyServer = new org.eclipse.jetty.server.Server();
@@ -1690,6 +1727,57 @@ public class JdkSinkBridgeTest {
                     SinkAllowlist.isAllowedServerExecutorCaller(
                             "org.eclipse.jetty.util.thread.TimerScheduler",
                             "org.eclipse.jetty.util.thread.TimerScheduler#run", tsInst, (Runnable) () -> { }));
+
+            // Live transformed TimerScheduler: starting it and waiting past its once-a-second
+            // self-re-arm (TimerScheduler#run -> schedule(this, 1, SECONDS)) MUST NOT latch
+            // asyncExecutors=false (requires keeping TimerScheduler#run visible on stack walk).
+            final ClassLoader parentCl = JdkSinkBridgeTest.class.getClassLoader();
+            ClassLoader timerLoader = new ClassLoader(parentCl) {
+                @Override
+                protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                    if ("org.eclipse.jetty.util.thread.TimerScheduler".equals(name)
+                            || name.startsWith("org.eclipse.jetty.util.thread.TimerScheduler$")) {
+                        Class<?> loaded = findLoadedClass(name);
+                        if (loaded == null) {
+                            String internal = name.replace('.', '/');
+                            try (java.io.InputStream in = parentCl.getResourceAsStream(internal + ".class")) {
+                                assertNotNull("missing class bytes for " + name, in);
+                                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                                byte[] buf = new byte[4096];
+                                int r;
+                                while ((r = in.read(buf)) >= 0) {
+                                    baos.write(buf, 0, r);
+                                }
+                                byte[] raw = baos.toByteArray();
+                                byte[] transformed = transformer.transform(this, internal, null,
+                                        JdkSinkBridgeTest.class.getProtectionDomain(), raw);
+                                byte[] def = transformed != null ? transformed : raw;
+                                loaded = defineClass(name, def, 0, def.length);
+                            } catch (Exception e) {
+                                throw new ClassNotFoundException(name, e);
+                            }
+                        }
+                        if (resolve) {
+                            resolveClass(loaded);
+                        }
+                        return loaded;
+                    }
+                    return super.loadClass(name, resolve);
+                }
+            };
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            RequestGate.disarm();
+            Object liveTimer = timerLoader.loadClass("org.eclipse.jetty.util.thread.TimerScheduler")
+                    .getDeclaredConstructor(String.class, boolean.class)
+                    .newInstance("keploy-test-timer", Boolean.TRUE);
+            try {
+                liveTimer.getClass().getMethod("start").invoke(liveTimer);
+                Thread.sleep(1350L);
+                assertFalse("live TimerScheduler self-re-arm must keep asyncExecutors=true (must not latch)",
+                        KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+            } finally {
+                liveTimer.getClass().getMethod("stop").invoke(liveTimer);
+            }
 
             // Transparent delegate skip MUST be method-exact: a non-execute method on HttpChannel
             // or SelectorManager calling QueuedThreadPool#execute MUST NOT be skipped even when

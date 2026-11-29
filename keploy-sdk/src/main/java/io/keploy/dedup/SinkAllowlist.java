@@ -570,7 +570,6 @@ final class SinkAllowlist {
             // (requires exact internal Jetty task + ServerConnector owner chain).
             "org.eclipse.jetty.util.thread.QueuedThreadPool$Runner#run",
             "org.eclipse.jetty.util.thread.QueuedThreadPool$Runner#doRunJob",
-            "org.eclipse.jetty.util.thread.QueuedThreadPool$2#run",
             "org.eclipse.jetty.util.thread.ReservedThreadExecutor$ReservedThread#run",
             // Jetty 9.4.57 / 11.0.24 jetty-server HttpConnection / HttpChannelState / HttpInput:
             // internal HTTP/1.1 connection open/complete, async dispatch (HttpChannelState.java:
