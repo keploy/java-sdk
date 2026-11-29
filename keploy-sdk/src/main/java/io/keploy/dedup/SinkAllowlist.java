@@ -545,61 +545,49 @@ final class SinkAllowlist {
     // closed automatically.
     //
     // Thin public Jetty/Undertow delegates (EatWhatYouKill, AdaptiveExecutionStrategy,
-    // SelectorManager#execute, HttpChannel#execute, WorkerUtils, ParseTimeoutUpdater,
-    // ConnectionUtils) are transparently skipped during stack walking so the real caller
-    // above them is validated (and for Jetty pool execution strategies, the submitted task
-    // class is also validated against an exact set of internal Jetty task classes).
+    // SelectorManager#execute, HttpChannel#execute, ServletChannel#execute,
+    // ContextHandler$ScopedContext#execute, Server$ServerContext#execute,
+    // VirtualThreads#execute, WorkerUtils, ParseTimeoutUpdater, ConnectionUtils) are
+    // transparently skipped during stack walking so the real caller above them is validated
+    // (and Jetty pool callers also validate the exact internal task class and owner chain).
     private static final Set<String> JETTY_POOL_BASE_CALLERS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             // Jetty 9.4.57 / 11.0.24 / 12.0.16 / 12.1.15 jetty-server AbstractConnector.java:
             // launches internal Acceptor loop on connector startup (also validates task is
             // AbstractConnector$Acceptor whose enclosing connector is exact ServerConnector).
             "org.eclipse.jetty.server.AbstractConnector#doStart",
             // Jetty 9.4.57 / 11.0.24 / 12.0.16 / 12.1.15 jetty-io ManagedSelector.java:
-            // internal NIO selector startup/accept/endpoint lifecycle (reached through
-            // transparently skipped SelectorManager#execute or execution strategies).
-            // Public ManagedSelector#submit is intentionally ABSENT; private
-            // ManagedSelector#execute also requires an exact internal Jetty task class.
+            // internal NIO selector startup and private execute() (reached through
+            // transparently skipped SelectorManager#execute or execution strategies;
+            // requires exact ManagedSelector task owned by ServerConnectorManager).
             "org.eclipse.jetty.io.ManagedSelector#doStart",
-            "org.eclipse.jetty.io.ManagedSelector#doStop",
             "org.eclipse.jetty.io.ManagedSelector#execute",
-            "org.eclipse.jetty.io.ManagedSelector#endPointOpened",
-            "org.eclipse.jetty.io.ManagedSelector#endPointClosed",
             "org.eclipse.jetty.io.ManagedSelector$Accept#run",
             "org.eclipse.jetty.io.ManagedSelector$CreateEndPoint#run",
             "org.eclipse.jetty.io.ManagedSelector$DestroyEndPoint#run",
             "org.eclipse.jetty.io.ManagedSelector$SelectorProducer#produce",
-            // Jetty 9.4.57 / 11.0.24 / 12.0.16 / 12.1.15 jetty-io SelectorManager.java:
-            // internal accept/connect/endPoint lifecycle (non-execute methods).
-            "org.eclipse.jetty.io.SelectorManager#accept",
-            "org.eclipse.jetty.io.SelectorManager#connect",
-            "org.eclipse.jetty.io.SelectorManager#doStart",
             // Jetty 9.4.57 / 11.0.24 / 12.0.16 / 12.1.15: QTP / ReservedThread worker roots
             // running already-admitted EatWhatYouKill / AdaptiveExecutionStrategy loops
-            // (also requires task class to be in JETTY_INTERNAL_POOL_TASK_CLASSES).
+            // (requires exact internal Jetty task + ServerConnector owner chain).
             "org.eclipse.jetty.util.thread.QueuedThreadPool$Runner#run",
             "org.eclipse.jetty.util.thread.QueuedThreadPool$Runner#doRunJob",
             "org.eclipse.jetty.util.thread.QueuedThreadPool$2#run",
             "org.eclipse.jetty.util.thread.ReservedThreadExecutor$ReservedThread#run",
-            // Jetty 9.4.57 / 11.0.24 jetty-server HttpConnection / HttpChannel / AsyncContextState:
-            // internal HTTP/1.1 connection open/complete and servlet async dispatch
-            // (reached directly or through transparently skipped HttpChannel#execute;
-            // all require task class to be in JETTY_INTERNAL_POOL_TASK_CLASSES so
-            // subclassed HttpConnection/HttpChannel cannot launder arbitrary Runnables).
-            // Note: AsyncContextState#start is intentionally ABSENT because ServerEntries
-            // already hooks AsyncContext.start via RequestGate.handAsyncContext.
+            // Jetty 9.4.57 / 11.0.24 jetty-server HttpConnection / HttpChannelState / HttpInput:
+            // internal HTTP/1.1 connection open/complete, async dispatch (HttpChannelState.java:
+            // scheduleDispatch calls _channel.execute(_channel)), and input wake
+            // (all require exact internal Jetty task classes).
             "org.eclipse.jetty.server.HttpConnection#onOpen",
             "org.eclipse.jetty.server.HttpConnection#onCompleted",
-            "org.eclipse.jetty.server.HttpConnection#onFillable",
-            "org.eclipse.jetty.server.HttpChannel#handle",
-            "org.eclipse.jetty.server.HttpChannel#onRequest",
-            "org.eclipse.jetty.server.HttpChannelState#onTimeout",
-            "org.eclipse.jetty.server.AsyncContextState#dispatch",
-            "org.eclipse.jetty.server.AsyncContextState#complete",
+            "org.eclipse.jetty.server.HttpChannelState#scheduleDispatch",
             "org.eclipse.jetty.server.HttpInput#wake",
-            // Jetty 12.0.16 / 12.1.15 jetty-server internal HttpConnection:
+            // Jetty 12.0.16 / 12.1.15 jetty-server internal HttpConnection & ee10/ee11
+            // ServletChannelState#scheduleDispatch (reaches QTP via transparently skipped
+            // ServletChannel#execute -> ScopedContext#execute -> ServerContext/VirtualThreads#execute;
+            // validates exact ScopedContext$$Lambda wrapping ServletChannel$$Lambda -> ServletChannel).
             "org.eclipse.jetty.server.internal.HttpConnection#onOpen",
-            "org.eclipse.jetty.server.internal.HttpConnection#onFillable",
             "org.eclipse.jetty.server.internal.HttpConnection$HttpStreamOverHTTP1#resume",
+            "org.eclipse.jetty.ee10.servlet.ServletChannelState#scheduleDispatch",
+            "org.eclipse.jetty.ee11.servlet.ServletChannelState#scheduleDispatch",
             // Jetty 9.4.57 / 11.0.24 / 12.0.16 / 12.1.15 jetty-util ReservedThreadExecutor.java:
             // private startReservedThread() spawns only its own ReservedThread worker.
             "org.eclipse.jetty.util.thread.ReservedThreadExecutor#startReservedThread",
@@ -626,7 +614,6 @@ final class SinkAllowlist {
             "org.eclipse.jetty.io.ManagedSelector$DestroyEndPoint",
             "org.eclipse.jetty.io.ManagedSelector$Connect",
             "org.eclipse.jetty.io.ManagedSelector$CloseConnections",
-            "org.eclipse.jetty.io.ManagedSelector$Stop",
             "org.eclipse.jetty.server.HttpConnection",
             "org.eclipse.jetty.server.HttpChannel",
             "org.eclipse.jetty.server.HttpChannelOverHttp",
@@ -714,6 +701,8 @@ final class SinkAllowlist {
     // Exact cited Jetty internal network EndPoint subclasses of public abstract IdleTimeout.
     // ByteArrayEndPoint and LocalConnector$LocalEndPoint are intentionally ABSENT because
     // app code can instantiate them directly with arbitrary Callbacks to launder onto Scheduler.
+    // The classes below can be instantiated by app code too, so each also has to be owned by a
+    // ServerConnector's ManagedSelector (isServerConnectorOwnedEndPoint).
     private static final Set<String> ALLOWED_JETTY_IDLE_TIMEOUT_CLASSES = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList(
                     "org.eclipse.jetty.io.SocketChannelEndPoint",
@@ -749,16 +738,10 @@ final class SinkAllowlist {
             // Undertow 2.2.37 / 2.3.18 undertow-core: HTTP/1.1 protocol accept/read/close lifecycle
             // (reached directly or through transparently skipped WorkerUtils / ParseTimeoutUpdater /
             // ConnectionUtils), internal Date header cache timer, session expiry, and servlet async timeout.
-            "io.undertow.server.protocol.http.HttpOpenListener#handleEvent",
             "io.undertow.server.protocol.http.HttpOpenListener#closeConnections",
-            "io.undertow.server.protocol.http.HttpReadListener#handleEvent",
             "io.undertow.server.protocol.http.HttpReadListener#handleEventWithNoRunningRequest",
             "io.undertow.server.protocol.http.HttpReadListener#exchangeComplete",
-            "io.undertow.server.protocol.http.HttpReadListener#requestReady",
             "io.undertow.server.protocol.http.HttpReadListener#newRequest",
-            "io.undertow.server.protocol.http.HttpServerConnection#terminateRequestChannel",
-            "io.undertow.server.protocol.http.HttpServerConnection#exchangeComplete",
-            "io.undertow.server.HttpServerExchange#endExchange",
             "io.undertow.Undertow$ListenerInfo#suspend",
             "io.undertow.util.DateUtils#getCurrentDateTime",
             "io.undertow.server.session.InMemorySessionManager$SessionImpl#bumpTimeout",
@@ -846,7 +829,8 @@ final class SinkAllowlist {
             return false;
         }
         if ("org.eclipse.jetty.io.IdleTimeout".equals(sinkName)) {
-            return receiver != null && ALLOWED_JETTY_IDLE_TIMEOUT_CLASSES.contains(receiver.getClass().getName());
+            return receiver != null && ALLOWED_JETTY_IDLE_TIMEOUT_CLASSES.contains(receiver.getClass().getName())
+                    && isServerConnectorOwnedEndPoint(receiver);
         }
         if ("org.eclipse.jetty.io.CyclicTimeout".equals(sinkName)) {
             if (receiver == null || !ALLOWED_JETTY_CYCLIC_TIMEOUT_CLASSES.contains(receiver.getClass().getName())) {
@@ -874,8 +858,27 @@ final class SinkAllowlist {
             // WorkerThread#run is only permitted for already-admitted ParseTimeoutUpdater#run re-arms.
             return task != null && "io.undertow.server.protocol.ParseTimeoutUpdater".equals(task.getClass().getName());
         }
+        if ("org.eclipse.jetty.util.thread.TimerScheduler#run".equals(callerFrame)) {
+            // TimerScheduler#run only re-arms itself (this.schedule(this, 1, SECONDS)).
+            return task != null && task == receiver
+                    && "org.eclipse.jetty.util.thread.TimerScheduler".equals(task.getClass().getName());
+        }
         if ("org.eclipse.jetty.server.AbstractConnector#doStart".equals(callerFrame)) {
             return isAllowedJettyAcceptorTask(task);
+        }
+        if ("org.eclipse.jetty.server.HttpChannelState#scheduleDispatch".equals(callerFrame)) {
+            if (task == null) {
+                return false;
+            }
+            String tc = task.getClass().getName();
+            return "org.eclipse.jetty.server.HttpChannelOverHttp".equals(tc)
+                    || "org.eclipse.jetty.server.HttpChannel".equals(tc);
+        }
+        if ("org.eclipse.jetty.ee10.servlet.ServletChannelState#scheduleDispatch".equals(callerFrame)) {
+            return isAllowedJettyScopedServletDispatchTask(task, "org.eclipse.jetty.ee10.servlet.ServletChannel");
+        }
+        if ("org.eclipse.jetty.ee11.servlet.ServletChannelState#scheduleDispatch".equals(callerFrame)) {
+            return isAllowedJettyScopedServletDispatchTask(task, "org.eclipse.jetty.ee11.servlet.ServletChannel");
         }
         if (isJettyPoolSink(sinkName)
                 && !"org.eclipse.jetty.util.thread.ReservedThreadExecutor#startReservedThread".equals(callerFrame)
@@ -890,6 +893,47 @@ final class SinkAllowlist {
             return isAllowedJettyInternalPoolTask(task);
         }
         return true;
+    }
+
+    // Jetty 12.0 / 12.1 ServletChannelState#scheduleDispatch calls
+    // _servletChannel.execute(_servletChannel::handle, req) ->
+    // ContextHandler$ScopedContext.execute(runnable, req) ->
+    // Server$ServerContext.execute / VirtualThreads.execute(pool, scopedLambda).
+    // Only a ScopedContext lambda wrapping a ServletChannel lambda capturing an exact
+    // ServletChannel instance is allowed; any app Runnable fails closed.
+    private static boolean isAllowedJettyScopedServletDispatchTask(Object task, String expectedServletChannelClass) {
+        if (task == null) {
+            return false;
+        }
+        String taskClass = task.getClass().getName();
+        if (!taskClass.startsWith("org.eclipse.jetty.server.handler.ContextHandler$ScopedContext$$Lambda")) {
+            return false;
+        }
+        String expectedStateLambdaPrefix = expectedServletChannelClass + "State$$Lambda";
+        String expectedChannelLambdaPrefix = expectedServletChannelClass + "$$Lambda";
+        try {
+            for (java.lang.reflect.Field f : task.getClass().getDeclaredFields()) {
+                f.setAccessible(true);
+                Object inner = f.get(task);
+                if (inner == null) {
+                    continue;
+                }
+                String innerClass = inner.getClass().getName();
+                if (innerClass.startsWith(expectedStateLambdaPrefix)
+                        || innerClass.startsWith(expectedChannelLambdaPrefix)) {
+                    for (java.lang.reflect.Field innerField : inner.getClass().getDeclaredFields()) {
+                        innerField.setAccessible(true);
+                        Object captured = innerField.get(inner);
+                        if (captured != null && expectedServletChannelClass.equals(captured.getClass().getName())) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+        return false;
     }
 
     private static boolean isAllowedJettyInternalPoolTask(Object task) {
@@ -975,6 +1019,46 @@ final class SinkAllowlist {
         }
     }
 
+    // The exact network EndPoint classes in ALLOWED_JETTY_IDLE_TIMEOUT_CLASSES have public
+    // constructors (SocketChannelEndPoint(SocketChannel, ManagedSelector, SelectionKey, Scheduler) and
+    // SslConnection(...) in Jetty 9.4.57 / 11.0.24 / 12.0.16 / 12.1.15), so app or library code can build
+    // one around its own channel with its own Connection and launder that Connection's onIdleExpired
+    // onto the connector Scheduler, exactly as with ByteArrayEndPoint. Only an endpoint that a
+    // ServerConnector's own ManagedSelector created passes: ServerConnector#newEndPoint arms its idle
+    // timeout with _selector set to that ManagedSelector and _key set to the SelectionKey that registers
+    // _channel with that ManagedSelector's NIO Selector (ManagedSelector#createEndPoint, all four
+    // versions). An SSL endpoint passes only when its enclosing SslConnection wraps such an endpoint.
+    private static boolean isServerConnectorOwnedEndPoint(Object endPoint) {
+        try {
+            String cls = endPoint.getClass().getName();
+            if ("org.eclipse.jetty.io.ssl.SslConnection$DecryptedEndPoint".equals(cls)
+                    || "org.eclipse.jetty.io.ssl.SslConnection$SslEndPoint".equals(cls)) {
+                Object ssl = readField(endPoint, "this$0");
+                if (ssl == null || !"org.eclipse.jetty.io.ssl.SslConnection".equals(ssl.getClass().getName())) {
+                    return false;
+                }
+                Object network = readField(ssl, "_endPoint");
+                return network != null && network != endPoint
+                        && "org.eclipse.jetty.io.SocketChannelEndPoint".equals(network.getClass().getName())
+                        && isServerConnectorOwnedEndPoint(network);
+            }
+            Object managedSelector = readField(endPoint, "_selector");
+            if (!isExactServerConnectorManagedSelector(managedSelector)) {
+                return false;
+            }
+            Object key = readField(endPoint, "_key");
+            Object channel = readField(endPoint, "_channel");
+            if (!(key instanceof java.nio.channels.SelectionKey) || channel == null) {
+                return false;
+            }
+            java.nio.channels.SelectionKey selectionKey = (java.nio.channels.SelectionKey) key;
+            Object nioSelector = readField(managedSelector, "_selector");
+            return selectionKey.channel() == channel && nioSelector != null && selectionKey.selector() == nioSelector;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static Object readField(Object obj, String fieldName) throws Exception {
         Class<?> c = obj.getClass();
         while (c != null) {
@@ -1018,6 +1102,9 @@ final class SinkAllowlist {
                 if ("org.xnio.nio.WorkerThread".equals(sinkClassName) && "run".equals(mn)) {
                     return false;
                 }
+                if ("org.eclipse.jetty.util.thread.TimerScheduler".equals(sinkClassName) && "run".equals(mn)) {
+                    return false;
+                }
                 return true;
             }
             if ("org.xnio.nio.WorkerThread".equals(sinkClassName)
@@ -1033,7 +1120,12 @@ final class SinkAllowlist {
                 }
                 if ("execute".equals(mn)
                         && ("org.eclipse.jetty.io.SelectorManager".equals(cn)
-                                || "org.eclipse.jetty.server.HttpChannel".equals(cn))) {
+                                || "org.eclipse.jetty.server.HttpChannel".equals(cn)
+                                || "org.eclipse.jetty.ee10.servlet.ServletChannel".equals(cn)
+                                || "org.eclipse.jetty.ee11.servlet.ServletChannel".equals(cn)
+                                || "org.eclipse.jetty.server.handler.ContextHandler$ScopedContext".equals(cn)
+                                || "org.eclipse.jetty.server.Server$ServerContext".equals(cn)
+                                || "org.eclipse.jetty.util.VirtualThreads".equals(cn))) {
                     return true;
                 }
             }

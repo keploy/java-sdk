@@ -193,6 +193,32 @@ public final class AsyncHonestyApp {
                 path = req.getRequestURI() == null ? "/" : req.getRequestURI();
             }
             long ms = req.getParameter("ms") == null ? 0L : Long.parseLong(req.getParameter("ms"));
+            if ("/async-dispatch-callable".equals(path)) {
+                // Spring MVC Callable / WebAsyncTask pattern: startAsync -> ac.start -> ac.dispatch.
+                final javax.servlet.AsyncContext ctx = req.startAsync();
+                ctx.start(() -> {
+                    sleepQuietly(ms);
+                    ctx.dispatch("/async-dispatch-done");
+                });
+                return;
+            }
+            if ("/async-dispatch-deferred".equals(path)) {
+                // Spring MVC DeferredResult pattern: startAsync -> tracked pool completes -> ac.dispatch.
+                final javax.servlet.AsyncContext ctx = req.startAsync();
+                PLAIN_POOL.submit(() -> {
+                    sleepQuietly(ms);
+                    ctx.dispatch("/async-dispatch-done");
+                });
+                return;
+            }
+            if ("/async-dispatch-done".equals(path)) {
+                byte[] ok = "dispatched-ok".getBytes(StandardCharsets.UTF_8);
+                resp.setContentType("text/plain");
+                resp.setContentLength(ok.length);
+                resp.getOutputStream().write(ok);
+                resp.flushBuffer();
+                return;
+            }
             if ("/async-after-complete".equals(path)) {
                 final javax.servlet.AsyncContext ctx = req.startAsync();
                 final long delay = ms;

@@ -1392,7 +1392,7 @@ public class JdkSinkBridgeTest {
                         ServerEntries.hadAsyncHookFailure());
 
                 // Runtime invocation of hooked synthetic base through an app subclass MUST latch
-                // asyncExecutors=false, while an allowed Jetty internal subclass on IdleTimeout passes.
+                // asyncExecutors=false, and so must the exact Jetty EndPoint class when no ServerConnector owns it.
                 final byte[] appSubBytes = generateSyntheticSubclass(appSubInternal, baseInternal);
                 final byte[] allowedSubBytes = generateSyntheticSubclass(allowedSubInternal, baseInternal);
                 ClassLoader runtimeLoader = new ClassLoader(JdkSinkBridgeTest.class.getClassLoader()) {
@@ -1445,14 +1445,16 @@ public class JdkSinkBridgeTest {
                         + " must latch asyncExecutors=false",
                         KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
 
-                // For IdleTimeout, the exact allowed Jetty EndPoint subclass must NOT latch;
+                // For IdleTimeout, the exact Jetty EndPoint class alone is not enough: app code can
+                // construct a SocketChannelEndPoint itself, so one that no ServerConnector's
+                // ManagedSelector owns (this synthetic one has no _selector/_key/_channel) must latch;
                 // for CyclicTimeout / CyclicTimeouts, even the internal subclass must fail closed
                 // when invoked from an unlisted caller (this test method).
                 KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
                 invokeSyntheticTimerMethod(baseCls, allowedInst, methodName, desc);
                 if ("org.eclipse.jetty.io.IdleTimeout".equals(baseFqcn)) {
-                    assertFalse("allowed Jetty EndPoint subclass " + allowedSubFqcn
-                            + " on IdleTimeout must pass cleanly",
+                    assertTrue("exact Jetty EndPoint class " + allowedSubFqcn
+                            + " not owned by a ServerConnector ManagedSelector must latch on IdleTimeout",
                             KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
                 } else {
                     assertTrue("unlisted caller invoking " + allowedSubFqcn + " on " + baseFqcn
@@ -1611,6 +1613,136 @@ public class JdkSinkBridgeTest {
                             "org.eclipse.jetty.io.IdleTimeout",
                             "org.eclipse.jetty.io.AbstractEndPoint#onOpen",
                             new org.eclipse.jetty.io.ByteArrayEndPoint()));
+            // SocketChannelEndPoint has a public constructor too: one that app code builds around its
+            // own channel, with no ServerConnector ManagedSelector and no SelectionKey, must fail closed,
+            // and so must the SSL endpoint of an SslConnection that wraps it.
+            try (java.nio.channels.SocketChannel appChannel = java.nio.channels.SocketChannel.open()) {
+                org.eclipse.jetty.io.SocketChannelEndPoint appEndPoint =
+                        new org.eclipse.jetty.io.SocketChannelEndPoint(appChannel, null, null, null);
+                assertFalse("app-built SocketChannelEndPoint on IdleTimeout must fail closed",
+                        SinkAllowlist.isAllowedServerExecutorCaller(
+                                "org.eclipse.jetty.io.IdleTimeout",
+                                "org.eclipse.jetty.io.AbstractEndPoint#onOpen", appEndPoint));
+                org.eclipse.jetty.io.ssl.SslConnection appSsl = new org.eclipse.jetty.io.ssl.SslConnection(
+                        new org.eclipse.jetty.io.ArrayByteBufferPool(), Runnable::run, appEndPoint,
+                        javax.net.ssl.SSLContext.getDefault().createSSLEngine());
+                assertFalse("SSL endpoint over an app-built SocketChannelEndPoint on IdleTimeout must fail closed",
+                        SinkAllowlist.isAllowedServerExecutorCaller(
+                                "org.eclipse.jetty.io.IdleTimeout",
+                                "org.eclipse.jetty.io.AbstractEndPoint#onOpen", appSsl.getDecryptedEndPoint()));
+            }
+
+            // Subclassed ServerConnector must fail closed on BOTH AbstractConnector#doStart (Acceptor)
+            // and ManagedSelector/EatWhatYouKill owner walks (even though connector != null).
+            org.eclipse.jetty.server.Server dummyServer = new org.eclipse.jetty.server.Server();
+            org.eclipse.jetty.server.ServerConnector subConnector = new org.eclipse.jetty.server.ServerConnector(dummyServer) { };
+            java.lang.reflect.Constructor<?> acceptorCtor = Class.forName("org.eclipse.jetty.server.AbstractConnector$Acceptor")
+                    .getDeclaredConstructor(org.eclipse.jetty.server.AbstractConnector.class, int.class);
+            acceptorCtor.setAccessible(true);
+            Object subAcceptor = acceptorCtor.newInstance(subConnector, Integer.valueOf(0));
+            assertFalse("Acceptor owned by subclassed ServerConnector must fail closed",
+                    SinkAllowlist.isAllowedServerExecutorCaller(
+                            "org.eclipse.jetty.util.thread.QueuedThreadPool",
+                            "org.eclipse.jetty.server.AbstractConnector#doStart", new Object(), subAcceptor));
+            org.eclipse.jetty.io.SelectorManager subManager = subConnector.getSelectorManager();
+            org.eclipse.jetty.io.ManagedSelector subManagedSelector = new org.eclipse.jetty.io.ManagedSelector(subManager, 0);
+            java.lang.reflect.Field strategyField = org.eclipse.jetty.io.ManagedSelector.class.getDeclaredField("_strategy");
+            strategyField.setAccessible(true);
+            Object subStrategy = strategyField.get(subManagedSelector);
+            assertFalse("ExecutionStrategy owned by subclassed ServerConnector must fail closed",
+                    SinkAllowlist.isAllowedServerExecutorCaller(
+                            "org.eclipse.jetty.util.thread.QueuedThreadPool",
+                            "org.eclipse.jetty.util.thread.QueuedThreadPool$Runner#run", new Object(), subStrategy));
+
+            // App-built EatWhatYouKill (non-ManagedSelector producer) must fail closed even from QTP Runner#run.
+            org.eclipse.jetty.util.thread.strategy.EatWhatYouKill appEwyk =
+                    new org.eclipse.jetty.util.thread.strategy.EatWhatYouKill(() -> () -> { }, Runnable::run);
+            assertFalse("app-built EatWhatYouKill on QueuedThreadPool$Runner#run must fail closed",
+                    SinkAllowlist.isAllowedServerExecutorCaller(
+                            "org.eclipse.jetty.util.thread.QueuedThreadPool",
+                            "org.eclipse.jetty.util.thread.QueuedThreadPool$Runner#run", new Object(), appEwyk));
+
+            // Servlet scheduleDispatch callers MUST fail closed on arbitrary Runnables (only exact
+            // HttpChannel/HttpChannelOverHttp or ScopedContext->ServletChannel lambdas pass).
+            assertFalse("HttpChannelState#scheduleDispatch with arbitrary task must fail closed",
+                    SinkAllowlist.isAllowedServerExecutorCaller(
+                            "org.eclipse.jetty.util.thread.QueuedThreadPool",
+                            "org.eclipse.jetty.server.HttpChannelState#scheduleDispatch", new Object(),
+                            (Runnable) () -> { }));
+            assertFalse("ee10 ServletChannelState#scheduleDispatch with arbitrary task must fail closed",
+                    SinkAllowlist.isAllowedServerExecutorCaller(
+                            "org.eclipse.jetty.util.thread.QueuedThreadPool",
+                            "org.eclipse.jetty.ee10.servlet.ServletChannelState#scheduleDispatch", new Object(),
+                            (Runnable) () -> { }));
+            assertFalse("ee11 ServletChannelState#scheduleDispatch with arbitrary task must fail closed",
+                    SinkAllowlist.isAllowedServerExecutorCaller(
+                            "org.eclipse.jetty.util.thread.QueuedThreadPool",
+                            "org.eclipse.jetty.ee11.servlet.ServletChannelState#scheduleDispatch", new Object(),
+                            (Runnable) () -> { }));
+
+            // TimerScheduler#run only permits re-arming itself (task == receiver, exact TimerScheduler).
+            org.eclipse.jetty.util.thread.TimerScheduler tsInst = new org.eclipse.jetty.util.thread.TimerScheduler();
+            assertTrue("TimerScheduler#run re-arming itself must pass",
+                    SinkAllowlist.isAllowedServerExecutorCaller(
+                            "org.eclipse.jetty.util.thread.TimerScheduler",
+                            "org.eclipse.jetty.util.thread.TimerScheduler#run", tsInst, tsInst));
+            assertFalse("TimerScheduler#run with arbitrary task must fail closed",
+                    SinkAllowlist.isAllowedServerExecutorCaller(
+                            "org.eclipse.jetty.util.thread.TimerScheduler",
+                            "org.eclipse.jetty.util.thread.TimerScheduler#run", tsInst, (Runnable) () -> { }));
+
+            // Transparent delegate skip MUST be method-exact: a non-execute method on HttpChannel
+            // or SelectorManager calling QueuedThreadPool#execute MUST NOT be skipped even when
+            // invoked by an allowlisted caller (ReservedThreadExecutor#startReservedThread).
+            final String qtpInternal = "org/eclipse/jetty/util/thread/QueuedThreadPool";
+            final byte[] rawQtp = generateSyntheticServerExecutorSink(qtpInternal, "execute", "(Ljava/lang/Runnable;)V");
+            final byte[] hookedQtp = transformer.transform(JdkSinkBridgeTest.class.getClassLoader(), qtpInternal,
+                    null, JdkSinkBridgeTest.class.getProtectionDomain(), rawQtp);
+            for (final String delegateInternal : new String[] {
+                "org/eclipse/jetty/server/HttpChannel",
+                "org/eclipse/jetty/io/SelectorManager"
+            }) {
+                final String delegateFqcn = delegateInternal.replace('/', '.');
+                final byte[] rawDelegate = generateSyntheticServerCaller(delegateInternal,
+                        "nonExecuteHelper", qtpInternal, "execute", "(Ljava/lang/Runnable;)V");
+                final byte[] rawAllowedParent = generateSyntheticStaticRelay(
+                        "org/eclipse/jetty/util/thread/ReservedThreadExecutor", "startReservedThread",
+                        delegateInternal, "nonExecuteHelper");
+                ClassLoader skipGuardLoader = new ClassLoader(JdkSinkBridgeTest.class.getClassLoader()) {
+                    @Override
+                    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                        byte[] bytes = null;
+                        if ("org.eclipse.jetty.util.thread.QueuedThreadPool".equals(name)) {
+                            bytes = hookedQtp;
+                        } else if (delegateFqcn.equals(name)) {
+                            bytes = rawDelegate;
+                        } else if ("org.eclipse.jetty.util.thread.ReservedThreadExecutor".equals(name)) {
+                            bytes = rawAllowedParent;
+                        }
+                        if (bytes != null) {
+                            Class<?> c = findLoadedClass(name);
+                            if (c == null) {
+                                c = defineClass(name, bytes, 0, bytes.length);
+                            }
+                            if (resolve) {
+                                resolveClass(c);
+                            }
+                            return c;
+                        }
+                        return super.loadClass(name, resolve);
+                    }
+                };
+                Object qtpObj = skipGuardLoader.loadClass("org.eclipse.jetty.util.thread.QueuedThreadPool")
+                        .getDeclaredConstructor().newInstance();
+                KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+                RequestGate.disarm();
+                skipGuardLoader.loadClass("org.eclipse.jetty.util.thread.ReservedThreadExecutor")
+                        .getMethod("startReservedThread", Object.class, Runnable.class)
+                        .invoke(null, qtpObj, (Runnable) () -> { });
+                assertTrue("non-execute method on " + delegateFqcn
+                        + " must NOT be skipped and must latch asyncExecutors=false",
+                        KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+            }
         } finally {
             ServerEntries.setHookStatusForTests(false, false, false, false, false);
             ServerEntries.restoreUnhookedAsyncDispatchers(savedUnhooked);
@@ -1800,6 +1932,24 @@ public class JdkSinkBridgeTest {
             mv.visitInsn(Opcodes.ACONST_NULL);
             mv.visitInsn(Opcodes.ARETURN);
         }
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] generateSyntheticStaticRelay(String callerInternal, String callerMethodName,
+            String targetInternal, String targetMethodName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, callerInternal, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, callerMethodName,
+                "(Ljava/lang/Object;Ljava/lang/Runnable;)V", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, targetInternal, targetMethodName,
+                "(Ljava/lang/Object;Ljava/lang/Runnable;)V", false);
+        mv.visitInsn(Opcodes.RETURN);
         mv.visitMaxs(0, 0);
         mv.visitEnd();
         cw.visitEnd();

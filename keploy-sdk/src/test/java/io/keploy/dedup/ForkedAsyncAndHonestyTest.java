@@ -637,6 +637,25 @@ public class ForkedAsyncAndHonestyTest {
                             cov2.contains("\"" + ASYNC_TAIL + "\""));
                     assertFalse(label + " W2 after in-window completion must be clean: " + cov2,
                             cov2.contains("contaminated"));
+
+                    // 2b. Servlet AsyncContext.dispatch() (Spring MVC Callable & DeferredResult patterns)
+                    //     must keep asyncExecutors=true with zero contamination on Tomcat, Jetty, and Undertow.
+                    String covCall = app.runHttpTest("ac/" + server + "-dispatch-callable", "/async-dispatch-callable?ms=20",
+                            "dispatched-ok");
+                    assertFalse(label + " /async-dispatch-callable must not be contaminated: " + covCall,
+                            covCall.contains("contaminated"));
+                    assertFalse(label + " /async-dispatch-callable must not cut: " + covCall,
+                            covCall.contains("windowCut"));
+                    assertTrue(label + " /async-dispatch-callable must keep asyncExecutors=true: " + app.lastHello,
+                            parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+                    String covDef = app.runHttpTest("ac/" + server + "-dispatch-deferred", "/async-dispatch-deferred?ms=20",
+                            "dispatched-ok");
+                    assertFalse(label + " /async-dispatch-deferred must not be contaminated: " + covDef,
+                            covDef.contains("contaminated"));
+                    assertFalse(label + " /async-dispatch-deferred must not cut: " + covDef,
+                            covDef.contains("windowCut"));
+                    assertTrue(label + " /async-dispatch-deferred must keep asyncExecutors=true: " + app.lastHello,
+                            parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
                 }
             }
 
@@ -1027,6 +1046,27 @@ public class ForkedAsyncAndHonestyTest {
                 assertFalse(label + " W2 must be clean: " + cov2, cov2.contains("contaminated"));
                 assertFalse(label + " W2 must not contain JakartaAsyncTail: " + cov2,
                         cov2.contains("\"" + tailPath + "\""));
+
+                // Servlet AsyncContext.dispatch() (Spring MVC Callable & DeferredResult patterns)
+                // must keep asyncExecutors=true with zero contamination on Jetty 11/12 & Undertow 2.3.
+                String covCall = app.runHttpTest("jk/" + serverName + "-dispatch-callable", "/async-dispatch-callable?ms=20",
+                        "dispatched-ok");
+                assertFalse(label + " /async-dispatch-callable must not be contaminated: " + covCall,
+                        covCall.contains("contaminated"));
+                assertFalse(label + " /async-dispatch-callable must not cut: " + covCall,
+                        covCall.contains("windowCut"));
+                assertTrue(label + " /async-dispatch-callable must keep asyncExecutors=true: " + app.lastHello
+                        + "\nlog:\n" + readFile(app.log),
+                        parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+                String covDef = app.runHttpTest("jk/" + serverName + "-dispatch-deferred", "/async-dispatch-deferred?ms=20",
+                        "dispatched-ok");
+                assertFalse(label + " /async-dispatch-deferred must not be contaminated: " + covDef,
+                        covDef.contains("contaminated"));
+                assertFalse(label + " /async-dispatch-deferred must not cut: " + covDef,
+                        covDef.contains("windowCut"));
+                assertTrue(label + " /async-dispatch-deferred must keep asyncExecutors=true: " + app.lastHello
+                        + "\nlog:\n" + readFile(app.log),
+                        parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
             }
         }
 
@@ -1052,7 +1092,8 @@ public class ForkedAsyncAndHonestyTest {
                     "/escape-sched-duration-lib?ms=200", "/escape-server-context-lib?ms=200",
                     "/escape-cyclic-timeout?ms=200",
                     "/escape-cyclic-timeouts?ms=200",
-                    "/escape-idle-timeout?ms=200"
+                    "/escape-idle-timeout?ms=200",
+                    "/escape-socket-endpoint-idle?ms=200"
                 }) {
                     try (ForkedApp app = startJakartaIsolatedFork(serverName + "-srv-esc", outDir, libDir, depsDir,
                             fqcn, "80", pm, null)) {
@@ -1256,6 +1297,9 @@ public class ForkedAsyncAndHonestyTest {
                 + "import org.eclipse.jetty.servlet.ServletContextHandler;\n"
                 + "import org.eclipse.jetty.servlet.ServletHolder;\n"
                 + "public final class JakartaJetty11App {\n"
+                + "    private static final java.util.concurrent.ExecutorService DEFERRED_POOL = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {\n"
+                + "        Thread t = new Thread(r, \"j11-deferred\"); t.setDaemon(true); return t;\n"
+                + "    });\n"
                 + "    public static void main(String[] args) throws Exception {\n"
                 + "        Server server = new Server(0);\n"
                 + "        ServletContextHandler ctx = new ServletContextHandler();\n"
@@ -1264,6 +1308,30 @@ public class ForkedAsyncAndHonestyTest {
                 + "            protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {\n"
                 + "                String path = req.getRequestURI();\n"
                 + "                long ms = req.getParameter(\"ms\") == null ? 0L : Long.parseLong(req.getParameter(\"ms\"));\n"
+                + "                if (\"/async-dispatch-callable\".equals(path)) {\n"
+                + "                    final AsyncContext ac = req.startAsync();\n"
+                + "                    ac.start(() -> {\n"
+                + "                        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n"
+                + "                        ac.dispatch(\"/async-dispatch-done\");\n"
+                + "                    });\n"
+                + "                    return;\n"
+                + "                }\n"
+                + "                if (\"/async-dispatch-deferred\".equals(path)) {\n"
+                + "                    final AsyncContext ac = req.startAsync();\n"
+                + "                    DEFERRED_POOL.submit(() -> {\n"
+                + "                        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n"
+                + "                        ac.dispatch(\"/async-dispatch-done\");\n"
+                + "                    });\n"
+                + "                    return;\n"
+                + "                }\n"
+                + "                if (\"/async-dispatch-done\".equals(path)) {\n"
+                + "                    byte[] ok = \"dispatched-ok\".getBytes(StandardCharsets.UTF_8);\n"
+                + "                    resp.setContentType(\"text/plain\");\n"
+                + "                    resp.setContentLength(ok.length);\n"
+                + "                    resp.getOutputStream().write(ok);\n"
+                + "                    resp.flushBuffer();\n"
+                + "                    return;\n"
+                + "                }\n"
                 + "                if (\"/async-after-complete\".equals(path)) {\n"
                 + "                    final AsyncContext ac = req.startAsync();\n"
                 + "                    ac.start(() -> {\n"
@@ -1317,6 +1385,9 @@ public class ForkedAsyncAndHonestyTest {
                 + "import org.eclipse.jetty.server.ServerConnector;\n"
                 + "import org.eclipse.jetty.util.thread.ThreadPool;\n"
                 + "public final class JakartaJetty12App {\n"
+                + "    private static final java.util.concurrent.ExecutorService DEFERRED_POOL = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {\n"
+                + "        Thread t = new Thread(r, \"j12-deferred\"); t.setDaemon(true); return t;\n"
+                + "    });\n"
                 + "    public static void main(String[] args) throws Exception {\n"
                 + "        final Server server = new Server(0);\n"
                 + "        ServletContextHandler ctx = new ServletContextHandler();\n"
@@ -1325,6 +1396,30 @@ public class ForkedAsyncAndHonestyTest {
                 + "            protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {\n"
                 + "                String path = req.getRequestURI();\n"
                 + "                long ms = req.getParameter(\"ms\") == null ? 0L : Long.parseLong(req.getParameter(\"ms\"));\n"
+                + "                if (\"/async-dispatch-callable\".equals(path)) {\n"
+                + "                    final AsyncContext ac = req.startAsync();\n"
+                + "                    ac.start(() -> {\n"
+                + "                        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n"
+                + "                        ac.dispatch(\"/async-dispatch-done\");\n"
+                + "                    });\n"
+                + "                    return;\n"
+                + "                }\n"
+                + "                if (\"/async-dispatch-deferred\".equals(path)) {\n"
+                + "                    final AsyncContext ac = req.startAsync();\n"
+                + "                    DEFERRED_POOL.submit(() -> {\n"
+                + "                        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n"
+                + "                        ac.dispatch(\"/async-dispatch-done\");\n"
+                + "                    });\n"
+                + "                    return;\n"
+                + "                }\n"
+                + "                if (\"/async-dispatch-done\".equals(path)) {\n"
+                + "                    byte[] ok = \"dispatched-ok\".getBytes(StandardCharsets.UTF_8);\n"
+                + "                    resp.setContentType(\"text/plain\");\n"
+                + "                    resp.setContentLength(ok.length);\n"
+                + "                    resp.getOutputStream().write(ok);\n"
+                + "                    resp.flushBuffer();\n"
+                + "                    return;\n"
+                + "                }\n"
                 + "                if (\"/async-after-complete\".equals(path)) {\n"
                 + "                    final AsyncContext ac = req.startAsync();\n"
                 + "                    ac.start(() -> {\n"
@@ -1403,6 +1498,20 @@ public class ForkedAsyncAndHonestyTest {
                 + "                    it.setIdleTimeout(ms);\n"
                 + "                    it.onOpen();\n"
                 + "                }\n"
+                + "                if (\"/escape-socket-endpoint-idle\".equals(path)) {\n"
+                + "                    final java.nio.channels.SocketChannel ch = java.nio.channels.SocketChannel.open();\n"
+                + "                    final org.eclipse.jetty.io.SocketChannelEndPoint ep = new org.eclipse.jetty.io.SocketChannelEndPoint(ch, null, null,\n"
+                + "                            ((ServerConnector) server.getConnectors()[0]).getScheduler());\n"
+                + "                    ep.setConnection(new org.eclipse.jetty.io.AbstractConnection(ep, server.getThreadPool()) {\n"
+                + "                        @Override public void onFillable() { }\n"
+                + "                        @Override public boolean onIdleExpired(java.util.concurrent.TimeoutException t) {\n"
+                + "                            JakartaAsyncTail.ran();\n"
+                + "                            try { ch.close(); } catch (IOException ignored) { }\n"
+                + "                            return false;\n"
+                + "                        }\n"
+                + "                    });\n"
+                + "                    ep.setIdleTimeout(ms);\n"
+                + "                }\n"
                 + "                if (\"/escape-reserved-try\".equals(path)) {\n"
                 + "                    org.eclipse.jetty.util.thread.ReservedThreadExecutor rte = ((org.eclipse.jetty.util.component.Container) server.getThreadPool())\n"
                 + "                            .getBean(org.eclipse.jetty.util.thread.ReservedThreadExecutor.class);\n"
@@ -1448,12 +1557,39 @@ public class ForkedAsyncAndHonestyTest {
                 + "import org.jboss.threads.EnhancedQueueExecutor;\n"
                 + "import org.xnio.XnioWorker;\n"
                 + "public final class JakartaUndertow23App {\n"
+                + "    private static final java.util.concurrent.ExecutorService DEFERRED_POOL = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {\n"
+                + "        Thread t = new Thread(r, \"ut23-deferred\"); t.setDaemon(true); return t;\n"
+                + "    });\n"
                 + "    private static volatile XnioWorker WORKER;\n"
                 + "    public static final class S extends HttpServlet {\n"
                 + "        @Override\n"
                 + "        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {\n"
                 + "            String path = req.getRequestURI();\n"
                 + "            long ms = req.getParameter(\"ms\") == null ? 0L : Long.parseLong(req.getParameter(\"ms\"));\n"
+                + "            if (\"/async-dispatch-callable\".equals(path)) {\n"
+                + "                final AsyncContext ac = req.startAsync();\n"
+                + "                ac.start(() -> {\n"
+                + "                    try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n"
+                + "                    ac.dispatch(\"/async-dispatch-done\");\n"
+                + "                });\n"
+                + "                return;\n"
+                + "            }\n"
+                + "            if (\"/async-dispatch-deferred\".equals(path)) {\n"
+                + "                final AsyncContext ac = req.startAsync();\n"
+                + "                DEFERRED_POOL.submit(() -> {\n"
+                + "                    try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n"
+                + "                    ac.dispatch(\"/async-dispatch-done\");\n"
+                + "                });\n"
+                + "                return;\n"
+                + "            }\n"
+                + "            if (\"/async-dispatch-done\".equals(path)) {\n"
+                + "                byte[] ok = \"dispatched-ok\".getBytes(StandardCharsets.UTF_8);\n"
+                + "                resp.setContentType(\"text/plain\");\n"
+                + "                resp.setContentLength(ok.length);\n"
+                + "                resp.getOutputStream().write(ok);\n"
+                + "                resp.flushBuffer();\n"
+                + "                return;\n"
+                + "            }\n"
                 + "            if (\"/async-after-complete\".equals(path)) {\n"
                 + "                final AsyncContext ac = req.startAsync();\n"
                 + "                ac.start(() -> {\n"
@@ -1894,10 +2030,14 @@ public class ForkedAsyncAndHonestyTest {
         }
 
         String runHttpTest(String testId, String path) throws IOException {
+            return runHttpTest(testId, path, "ok");
+        }
+
+        String runHttpTest(String testId, String path, String expectedBody) throws IOException {
             send("START " + testId);
             String ack = nextNonHello();
             assertEquals("ACK", ack);
-            assertEquals("ok", httpGet(port, path));
+            assertEquals(expectedBody, httpGet(port, path));
             send("END " + testId);
             String cov = nextNonHello();
             assertTrue("expected COV, got: " + cov, cov != null && cov.startsWith("COV "));
