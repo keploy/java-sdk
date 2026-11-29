@@ -1840,10 +1840,11 @@ final class ServerEntries implements ClassFileTransformer {
                     Label thrown = new Label();
                     mv.visitTryCatchBlock(start, end, thrown, null);
 
-                    // Runnable handed = RequestGate.handXnioWorker(r);
+                    // Runnable handed = RequestGate.handXnioWorker(this, r);
+                    mv.visitVarInsn(Opcodes.ALOAD, 0);
                     mv.visitVarInsn(Opcodes.ALOAD, 1);
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, GATE, "handXnioWorker",
-                            "(Ljava/lang/Runnable;)Ljava/lang/Runnable;", false);
+                            "(Ljava/lang/Object;Ljava/lang/Runnable;)Ljava/lang/Runnable;", false);
                     mv.visitVarInsn(Opcodes.ASTORE, 2);
                     // boolean tracked = RequestGate.enterXnioWorkerDispatch(handed);
                     mv.visitVarInsn(Opcodes.ALOAD, 2);

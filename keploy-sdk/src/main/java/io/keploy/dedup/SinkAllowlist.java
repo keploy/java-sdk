@@ -819,6 +819,78 @@ final class SinkAllowlist {
         return null;
     }
 
+    private static final String UNDERTOW_SESSION_IMPL_CLASS =
+            "io.undertow.server.session.InMemorySessionManager$SessionImpl";
+    private static final String UNDERTOW_SESSION_CANCEL_TASK_CLASS =
+            "io.undertow.server.session.InMemorySessionManager$SessionImpl$2";
+    private static final String UNDERTOW_SESSION_CANCEL_TASK_CALLER =
+            UNDERTOW_SESSION_CANCEL_TASK_CLASS + "#run";
+    private static final String UNDERTOW_SESSION_EXPIRY_WORKER_TASK_CLASS =
+            "io.undertow.server.session.InMemorySessionManager$SessionImpl$2$1";
+
+    /**
+     * Returns {@code true} iff an outside-window {@code org.xnio.XnioWorker.execute(Runnable)}
+     * call is Undertow's own {@code InMemorySessionManager$SessionImpl} timer-driven session
+     * expiry dispatch (Undertow 2.2.37 / 2.3.18 {@code SessionImpl$2#run} dispatching
+     * {@code new SessionImpl$2$1(this)} onto {@code SessionImpl.this.worker}).
+     *
+     * <p>Every part of the dispatch is verified by construction so no app or library
+     * {@code XnioWorker.execute} call can pass:
+     * <ol>
+     *   <li>{@code receiver != null} and {@code task != null};</li>
+     *   <li>the immediate external caller frame (skipping only Keploy frames and
+     *       {@code org.xnio.XnioWorker} itself, never reflection or app frames) is
+     *       exact {@code io.undertow.server.session.InMemorySessionManager$SessionImpl$2#run};</li>
+     *   <li>{@code task}'s exact runtime class is
+     *       {@code io.undertow.server.session.InMemorySessionManager$SessionImpl$2$1};</li>
+     *   <li>owner-identity chain: {@code task.this$1} is an exact
+     *       {@code InMemorySessionManager$SessionImpl$2} in the same {@link ClassLoader},
+     *       its {@code this$0} is an exact {@code InMemorySessionManager$SessionImpl} in
+     *       the same {@link ClassLoader}, {@code session.cancelTask == cancelTask}, and
+     *       {@code session.worker == receiver}.</li>
+     * </ol>
+     */
+    static boolean isAllowedUndertowSessionExpiryXnioDispatch(Object receiver, Runnable task) {
+        if (receiver == null || task == null
+                || !UNDERTOW_SESSION_EXPIRY_WORKER_TASK_CLASS.equals(task.getClass().getName())) {
+            return false;
+        }
+        String callerFrame = firstExternalCallerFrameSkipping("org.xnio.XnioWorker");
+        boolean allowed = isAllowedUndertowSessionExpiryXnioDispatch(receiver, task, callerFrame);
+        audit("xnio-worker:execute", allowed, "caller", receiver, task, callerFrame);
+        return allowed;
+    }
+
+    static boolean isAllowedUndertowSessionExpiryXnioDispatch(Object receiver, Runnable task, String callerFrame) {
+        if (receiver == null || task == null || !UNDERTOW_SESSION_CANCEL_TASK_CALLER.equals(callerFrame)) {
+            return false;
+        }
+        Class<?> taskClass = task.getClass();
+        if (!UNDERTOW_SESSION_EXPIRY_WORKER_TASK_CLASS.equals(taskClass.getName())) {
+            return false;
+        }
+        ClassLoader taskLoader = taskClass.getClassLoader();
+        try {
+            Object cancelTask = readField(task, "this$1");
+            if (cancelTask == null
+                    || !UNDERTOW_SESSION_CANCEL_TASK_CLASS.equals(cancelTask.getClass().getName())
+                    || cancelTask.getClass().getClassLoader() != taskLoader) {
+                return false;
+            }
+            Object sessionImpl = readField(cancelTask, "this$0");
+            if (sessionImpl == null
+                    || !UNDERTOW_SESSION_IMPL_CLASS.equals(sessionImpl.getClass().getName())
+                    || sessionImpl.getClass().getClassLoader() != taskLoader) {
+                return false;
+            }
+            Object sessionCancelTask = readField(sessionImpl, "cancelTask");
+            Object sessionWorker = readField(sessionImpl, "worker");
+            return sessionCancelTask == cancelTask && sessionWorker == receiver;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     static boolean isAllowedServerExecutorCaller(String sinkName, String callerFrame, Object receiver) {
         return isAllowedServerExecutorCaller(sinkName, callerFrame, receiver, null);
     }

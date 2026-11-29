@@ -219,6 +219,17 @@ public final class AsyncHonestyApp {
                 resp.flushBuffer();
                 return;
             }
+            if ("/session-expire".equals(path)) {
+                javax.servlet.http.HttpSession session = req.getSession(true);
+                session.setMaxInactiveInterval(1);
+                session.setAttribute("k", "v");
+                byte[] ok = "session-armed".getBytes(StandardCharsets.UTF_8);
+                resp.setContentType("text/plain");
+                resp.setContentLength(ok.length);
+                resp.getOutputStream().write(ok);
+                resp.flushBuffer();
+                return;
+            }
             if ("/async-after-complete".equals(path)) {
                 final javax.servlet.AsyncContext ctx = req.startAsync();
                 final long delay = ms;
