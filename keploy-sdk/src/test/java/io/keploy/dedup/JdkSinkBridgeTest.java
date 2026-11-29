@@ -952,6 +952,225 @@ public class JdkSinkBridgeTest {
     }
 
     @Test
+    public void undertowSessionExpiryXnioDispatchAllowsOnlyExactOwnedCancelTaskAndFailsClosedOtherwise()
+            throws Exception {
+        final ServerEntries transformer = new ServerEntries(true);
+        final byte[] rawWorker = generateSyntheticXnioWorker();
+        final java.util.Set<String> childDefined = new java.util.HashSet<>(java.util.Arrays.asList(
+                "org.xnio.XnioWorker",
+                "org.example.ForgedExpiryTask",
+                "io.undertow.server.session.InMemorySessionManager$SessionImpl",
+                "io.undertow.server.session.InMemorySessionManager$SessionImpl$1",
+                "io.undertow.server.session.InMemorySessionManager$SessionImpl$2",
+                "io.undertow.server.session.InMemorySessionManager$SessionImpl$2$1"
+        ));
+        java.util.Set<String> savedUnhooked = ServerEntries.snapshotUnhookedAsyncDispatchers();
+        ClassLoader cl = new ClassLoader(JdkSinkBridgeTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (childDefined.contains(name)) {
+                    Class<?> found = findLoadedClass(name);
+                    if (found == null) {
+                        found = findClass(name);
+                    }
+                    if (resolve) {
+                        resolveClass(found);
+                    }
+                    return found;
+                }
+                return super.loadClass(name, resolve);
+            }
+
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if ("org.xnio.XnioWorker".equals(name)) {
+                    byte[] out = transformer.transform(this, "org/xnio/XnioWorker", null,
+                            JdkSinkBridgeTest.class.getProtectionDomain(), rawWorker);
+                    byte[] effective = out != null ? out : rawWorker;
+                    return defineClass(name, effective, 0, effective.length);
+                }
+                if ("org.example.ForgedExpiryTask".equals(name)) {
+                    ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
+                    cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "org/example/ForgedExpiryTask", null,
+                            "java/lang/Object", new String[]{"java/lang/Runnable"});
+                    cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, "this$1", "Ljava/lang/Object;", null, null)
+                            .visitEnd();
+                    MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "(Ljava/lang/Object;)V",
+                            null, null);
+                    ctor.visitCode();
+                    ctor.visitVarInsn(Opcodes.ALOAD, 0);
+                    ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+                    ctor.visitVarInsn(Opcodes.ALOAD, 0);
+                    ctor.visitVarInsn(Opcodes.ALOAD, 1);
+                    ctor.visitFieldInsn(Opcodes.PUTFIELD, "org/example/ForgedExpiryTask", "this$1",
+                            "Ljava/lang/Object;");
+                    ctor.visitInsn(Opcodes.RETURN);
+                    ctor.visitMaxs(0, 0);
+                    ctor.visitEnd();
+                    MethodVisitor run = cw.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null);
+                    run.visitCode();
+                    run.visitInsn(Opcodes.RETURN);
+                    run.visitMaxs(0, 0);
+                    run.visitEnd();
+                    cw.visitEnd();
+                    byte[] bytes = cw.toByteArray();
+                    return defineClass(name, bytes, 0, bytes.length);
+                }
+                if (childDefined.contains(name)) {
+                    String res = name.replace('.', '/') + ".class";
+                    try (java.io.InputStream in = JdkSinkBridgeTest.class.getClassLoader().getResourceAsStream(res)) {
+                        if (in == null) {
+                            throw new ClassNotFoundException(name);
+                        }
+                        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+                        byte[] chunk = new byte[4096];
+                        int n;
+                        while ((n = in.read(chunk)) >= 0) {
+                            buf.write(chunk, 0, n);
+                        }
+                        byte[] bytes = buf.toByteArray();
+                        return defineClass(name, bytes, 0, bytes.length);
+                    } catch (java.io.IOException e) {
+                        throw new ClassNotFoundException(name, e);
+                    }
+                }
+                throw new ClassNotFoundException(name);
+            }
+        };
+
+        Class<?> workerCls = cl.loadClass("org.xnio.XnioWorker");
+        Class<?> sessionImplCls = cl.loadClass("io.undertow.server.session.InMemorySessionManager$SessionImpl");
+        Class<?> cancelTaskCls = cl.loadClass("io.undertow.server.session.InMemorySessionManager$SessionImpl$2");
+        Class<?> workerTaskCls = cl.loadClass("io.undertow.server.session.InMemorySessionManager$SessionImpl$2$1");
+
+        final AtomicBoolean trackedDuringExecute = new AtomicBoolean(false);
+        final AtomicReference<Runnable> capturedTask = new AtomicReference<>();
+        final AtomicBoolean throwOnExecute = new AtomicBoolean(false);
+        Object ownWorker = workerCls.getDeclaredConstructor(AtomicBoolean.class, AtomicReference.class,
+                AtomicBoolean.class).newInstance(trackedDuringExecute, capturedTask, throwOnExecute);
+        Object foreignWorker = workerCls.getDeclaredConstructor(AtomicBoolean.class, AtomicReference.class,
+                AtomicBoolean.class).newInstance(new AtomicBoolean(), new AtomicReference<Runnable>(),
+                new AtomicBoolean());
+        Method execMethod = workerCls.getMethod("execute", Runnable.class);
+
+        java.lang.reflect.Constructor<?> sessionCtor = sessionImplCls.getDeclaredConstructor(
+                io.undertow.server.session.InMemorySessionManager.class,
+                io.undertow.server.session.SessionConfig.class,
+                org.xnio.XnioIoThread.class,
+                workerCls,
+                int.class);
+        sessionCtor.setAccessible(true);
+        Object session = sessionCtor.newInstance(null, null, null, ownWorker, Integer.valueOf(-1));
+        java.lang.reflect.Field cancelTaskField = sessionImplCls.getDeclaredField("cancelTask");
+        cancelTaskField.setAccessible(true);
+        Runnable cancelTask = (Runnable) cancelTaskField.get(session);
+        assertEquals("io.undertow.server.session.InMemorySessionManager$SessionImpl$2",
+                cancelTask.getClass().getName());
+
+        java.lang.reflect.Constructor<?> workerTaskCtor = workerTaskCls.getDeclaredConstructor(cancelTaskCls);
+        workerTaskCtor.setAccessible(true);
+        Runnable realWorkerTask = (Runnable) workerTaskCtor.newInstance(cancelTask);
+
+        boolean savedLatch = KeployDedupAgent.observedPreCapturedUntrackedExecutor.get();
+        KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+        try {
+            // 1. Armed outside any request window: real SessionImpl$2#run() dispatching
+            //    SessionImpl$2$1 onto its own XnioWorker enters tracked dispatch (so internal
+            //    XNIO queue/thread sinks stay clean) WITHOUT latching asyncExecutors=false and
+            //    WITHOUT wrapping in a Hand permit.
+            RequestGate.open("xnio-expiry-1", null);
+            RequestGate.await(1000);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            trackedDuringExecute.set(false);
+            capturedTask.set(null);
+
+            cancelTask.run();
+
+            assertTrue("verified Undertow session expiry must enter tracked dispatch inside XnioWorker.execute",
+                    trackedDuringExecute.get());
+            assertFalse("tracked dispatch must exit cleanly after XnioWorker.execute returns",
+                    RequestGate.isTrackedDispatchActive());
+            assertNotNull("expiry task must reach keploy$async$execute", capturedTask.get());
+            assertFalse("expiry background wrapper must NOT carry a RequestGate.Hand permit",
+                    RequestGate.isTrackedTask(capturedTask.get()));
+            assertFalse("verified Undertow session expiry must NOT latch asyncExecutors=false (armed)",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+            // 2. Unarmed outside any request: real SessionImpl$2#run() also stays clean.
+            RequestGate.disarm();
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            trackedDuringExecute.set(false);
+            capturedTask.set(null);
+
+            cancelTask.run();
+
+            assertTrue("verified Undertow session expiry must enter tracked dispatch (unarmed)",
+                    trackedDuringExecute.get());
+            assertFalse("verified Undertow session expiry must NOT latch asyncExecutors=false (unarmed)",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+            // 3. Adversarial: passing the REAL SessionImpl$2$1 instance directly from app/test
+            //    code (wrong caller frame) must FAIL CLOSED and latch asyncExecutors=false.
+            RequestGate.open("xnio-expiry-2", null);
+            RequestGate.await(1000);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            trackedDuringExecute.set(false);
+            capturedTask.set(null);
+
+            execMethod.invoke(ownWorker, realWorkerTask);
+
+            assertFalse("direct/reflective call with SessionImpl$2$1 must NOT enter tracked dispatch",
+                    trackedDuringExecute.get());
+            assertTrue("direct/reflective call with SessionImpl$2$1 must latch asyncExecutors=false",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+            // 4. Adversarial: passing an arbitrary app Runnable from outside a window must FAIL CLOSED.
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            trackedDuringExecute.set(false);
+            execMethod.invoke(ownWorker, (Runnable) () -> { });
+            assertFalse("app Runnable outside window must NOT enter tracked dispatch",
+                    trackedDuringExecute.get());
+            assertTrue("app Runnable outside window must latch asyncExecutors=false",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+            // 5. Predicate owner-identity checks: exact caller + exact owned worker + attached cancelTask.
+            final String validCaller = "io.undertow.server.session.InMemorySessionManager$SessionImpl$2#run";
+            assertTrue("exact caller + exact SessionImpl$2$1 + own worker must pass",
+                    SinkAllowlist.isAllowedUndertowSessionExpiryXnioDispatch(ownWorker, realWorkerTask, validCaller));
+            assertFalse("null receiver must fail closed",
+                    SinkAllowlist.isAllowedUndertowSessionExpiryXnioDispatch(null, realWorkerTask, validCaller));
+            assertFalse("foreign XnioWorker receiver must fail closed",
+                    SinkAllowlist.isAllowedUndertowSessionExpiryXnioDispatch(foreignWorker, realWorkerTask, validCaller));
+            assertFalse("non-SessionImpl$2$1 app Runnable must fail closed even with valid caller",
+                    SinkAllowlist.isAllowedUndertowSessionExpiryXnioDispatch(ownWorker, () -> { }, validCaller));
+            assertFalse("wrong caller frame must fail closed",
+                    SinkAllowlist.isAllowedUndertowSessionExpiryXnioDispatch(ownWorker, realWorkerTask,
+                            "com.example.App#run"));
+
+            // Detached/forged cancelTask (session.cancelTask != task.this$1) must fail closed.
+            java.lang.reflect.Constructor<?> cancelCtor = cancelTaskCls.getDeclaredConstructor(sessionImplCls);
+            cancelCtor.setAccessible(true);
+            Object detachedCancelTask = cancelCtor.newInstance(session);
+            Runnable detachedWorkerTask = (Runnable) workerTaskCtor.newInstance(detachedCancelTask);
+            assertFalse("detached SessionImpl$2 not registered as session.cancelTask must fail closed",
+                    SinkAllowlist.isAllowedUndertowSessionExpiryXnioDispatch(ownWorker, detachedWorkerTask,
+                            validCaller));
+
+            // Forged Runnable in the same ClassLoader carrying a real this$1 == session.cancelTask
+            // reference must STILL fail closed because its runtime class is not SessionImpl$2$1.
+            Class<?> forgedTaskCls = cl.loadClass("org.example.ForgedExpiryTask");
+            Runnable forgedTask = (Runnable) forgedTaskCls.getConstructor(Object.class).newInstance(cancelTask);
+            assertFalse("forged Runnable with matching this$1 in same ClassLoader must fail closed",
+                    SinkAllowlist.isAllowedUndertowSessionExpiryXnioDispatch(ownWorker, forgedTask, validCaller));
+        } finally {
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(savedUnhooked);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(savedLatch);
+            RequestGate.disarm();
+        }
+    }
+
+    @Test
     public void jettyAndUndertowLatchOnCallHooksFailClosedWhenInvoked() throws Exception {
         final ServerEntries transformer = new ServerEntries(true);
         String[][] targets = {

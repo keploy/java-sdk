@@ -727,24 +727,65 @@ public final class RequestGate {
     }
 
     /**
+     * Non-{@link Hand} wrapper for Undertow's verified timer-driven session-expiry
+     * dispatch onto {@code XnioWorker.execute(Runnable)}. {@link #enterXnioWorkerDispatch}
+     * recognizes it so {@code XnioWorker}'s internal task-pool queue/thread-start sinks
+     * stay clean while the task itself executes on the worker thread with NO request
+     * window permit and NO tracked-dispatch scope (so any app listener or user async
+     * hand-off triggered during invalidation still fails closed).
+     */
+    private static final class XnioIdleBackgroundTask implements Runnable {
+        final Runnable task;
+
+        XnioIdleBackgroundTask(Runnable task) {
+            this.task = task;
+        }
+
+        @Override
+        public void run() {
+            task.run();
+        }
+    }
+
+    /**
      * Wraps a {@link Runnable} dispatched onto Undertow's {@code org.xnio.XnioWorker}
      * so both Undertow's own I/O-to-worker request dispatch (from hooked
      * {@code Connectors.executeRootHandler}) and in-request {@code XnioWorker.execute}
-     * calls hold the active request window's permit. Any call outside an active
-     * request window, tracked job, or unarmed server request fails closed by
-     * latching {@code asyncExecutors=false}.
+     * calls hold the active request window's permit. Outside-window calls fail closed
+     * by latching {@code asyncExecutors=false} except for Undertow's verified
+     * {@code InMemorySessionManager$SessionImpl} timer-driven expiry dispatch, which
+     * runs unwrapped of any window permit via {@code XnioIdleBackgroundTask}.
      *
      * @param task runnable passed to {@code XnioWorker.execute(Runnable)}
      * @return wrapped runnable holding the window permit, or {@code task} unchanged
      */
     public static Runnable handXnioWorker(Runnable task) {
+        return handXnioWorker(null, task);
+    }
+
+    /**
+     * Receiver-aware overload invoked by {@code ServerEntries#wrapXnioWorkerExecute}
+     * so Undertow's timer-driven session-expiry dispatch can be verified against the
+     * exact {@code XnioWorker} instance owned by {@code InMemorySessionManager$SessionImpl}.
+     *
+     * @param receiver {@code org.xnio.XnioWorker} instance on which {@code execute} was called
+     * @param task     runnable passed to {@code XnioWorker.execute(Runnable)}
+     * @return wrapped runnable holding the window permit, an {@code XnioIdleBackgroundTask}
+     *         for verified Undertow session expiry, or {@code task} unchanged
+     */
+    public static Runnable handXnioWorker(Object receiver, Runnable task) {
         if (task == null) {
             return null;
         }
         if (!armed) {
-            noteUnarmedHandOffIfInFlight();
             if (!isInsideUnarmedRequest()) {
+                if (SinkAllowlist.isAllowedUndertowSessionExpiryXnioDispatch(receiver, task)) {
+                    return new XnioIdleBackgroundTask(task);
+                }
+                noteUnarmedHandOffIfInFlight();
                 noteBackgroundWorkerOutsideWindow("untracked-async:xnio-worker-outside-window", false);
+            } else {
+                noteUnarmedHandOffIfInFlight();
             }
             return task;
         }
@@ -754,6 +795,9 @@ public final class RequestGate {
         Window window = INSIDE.get();
         JobGate.Attribution job = currentOrExpiredJob(window);
         if (window == null && job == null) {
+            if (SinkAllowlist.isAllowedUndertowSessionExpiryXnioDispatch(receiver, task)) {
+                return new XnioIdleBackgroundTask(task);
+            }
             noteBackgroundWorkerOutsideWindow("untracked-async:xnio-worker-outside-window", true);
             return task;
         }
@@ -768,15 +812,18 @@ public final class RequestGate {
 
     /**
      * Enters a tracked dispatch scope around {@code XnioWorker.execute} only when
-     * the dispatch carries a proven {@link Hand} permit (or belongs to an unarmed
-     * server request inside {@code Connectors.executeRootHandler}). Outside-window
-     * calls return {@code false} so downstream JDK sinks still fail closed.
+     * the dispatch carries a proven {@code Hand} permit, a verified Undertow
+     * session-expiry {@code XnioIdleBackgroundTask}, or belongs to an unarmed
+     * server request inside {@code Connectors.executeRootHandler}. Outside-window
+     * app calls return {@code false} so downstream JDK sinks still fail closed.
      *
-     * @param handed task returned by {@link #handXnioWorker(Runnable)}
+     * @param handed task returned by {@link #handXnioWorker(Object, Runnable)}
      * @return {@code true} if a tracked dispatch scope was entered
      */
     public static boolean enterXnioWorkerDispatch(Object handed) {
-        if (handed instanceof Hand || (!armed && isInsideUnarmedRequest())) {
+        if (handed instanceof Hand
+                || handed instanceof XnioIdleBackgroundTask
+                || (!armed && isInsideUnarmedRequest())) {
             enterTrackedDispatch();
             return true;
         }

@@ -755,11 +755,9 @@ public class SessionListenerHookTest {
                     String warm = app.runHttpTest("se/" + server + "-warm", "/clean");
                     assertFalse(label + " warm must not carry session-listener: " + warm,
                             warm.contains("session-listener:"));
-                    if (!"undertow".equals(server)) {
-                        assertFalse(label + " warm must not be contaminated: " + warm, warm.contains("contaminated"));
-                        assertTrue(label + " baseline must keep asyncExecutors=true: " + app.lastHello,
-                                parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
-                    }
+                    assertFalse(label + " warm must not be contaminated: " + warm, warm.contains("contaminated"));
+                    assertTrue(label + " baseline must keep asyncExecutors=true: " + app.lastHello,
+                            parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
                     String cov1 = app.runHttpTest("se/" + server + "-create", "/create-session?ttl=1&bind=true");
                     assertFalse(label + " /create-session must not contaminate with session-listener: " + cov1,
                             cov1.contains("session-listener:"));
@@ -778,18 +776,16 @@ public class SessionListenerHookTest {
 
                 // 1b. Background session expiry with ONLY HttpSessionBindingListener (no HttpSessionListener) ->
                 //     W2 contaminated ("session-listener:...#valueUnbound") + latched!
-                if (!"undertow".equals(server)) {
-                    try (ForkedApp app = startSessionFork(server, "none", prefixMode)) {
-                        app.runHttpTest("se/" + server + "-bind-create", "/create-session?ttl=1&bind=true");
-                        String cov2 = app.runHttpTest("se/" + server + "-bind-expire",
-                                "/sleep?ms=8000&waitExpiry=true");
-                        assertTrue(label + " W2 overlapping HttpSessionBindingListener.valueUnbound MUST carry"
-                                + " session-listener: " + cov2 + "\nlog:\n" + readFile(app.log),
-                                cov2.contains("session-listener:") && cov2.contains("#valueUnbound"));
-                        assertFalse(label + " background valueUnbound MUST latch asyncExecutors=false: "
-                                + app.lastHello,
-                                parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
-                    }
+                try (ForkedApp app = startSessionFork(server, "none", prefixMode)) {
+                    app.runHttpTest("se/" + server + "-bind-create", "/create-session?ttl=1&bind=true");
+                    String cov2 = app.runHttpTest("se/" + server + "-bind-expire",
+                            "/sleep?ms=8000&waitExpiry=true");
+                    assertTrue(label + " W2 overlapping HttpSessionBindingListener.valueUnbound MUST carry"
+                            + " session-listener: " + cov2 + "\nlog:\n" + readFile(app.log),
+                            cov2.contains("session-listener:") && cov2.contains("#valueUnbound"));
+                    assertFalse(label + " background valueUnbound MUST latch asyncExecutors=false: "
+                            + app.lastHello,
+                            parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
                 }
 
                 // 2. Synchronous in-request session.invalidate() WITH listeners -> ZERO session-listener contamination!
@@ -797,27 +793,24 @@ public class SessionListenerHookTest {
                     String cov1 = app.runHttpTest("se/" + server + "-sync-inv", "/invalidate-sync");
                     assertFalse(label + " synchronous in-request invalidate must not carry session-listener: " + cov1,
                             cov1.contains("session-listener:"));
-                    if (!"undertow".equals(server)) {
-                        assertFalse(label + " synchronous in-request invalidate must not be contaminated: " + cov1,
-                                cov1.contains("contaminated"));
-                        assertTrue(label + " synchronous in-request invalidate must keep asyncExecutors=true: "
-                                + app.lastHello + "\nlog:\n" + readFile(app.log),
-                                parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
-                    }
+                    assertFalse(label + " synchronous in-request invalidate must not be contaminated: " + cov1,
+                            cov1.contains("contaminated"));
+                    assertTrue(label + " synchronous in-request invalidate must keep asyncExecutors=true: "
+                            + app.lastHello + "\nlog:\n" + readFile(app.log),
+                            parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
                 }
 
-                // 3. Background session expiry with NO app listeners on Tomcat & Jetty -> ZERO false latch!
-                if (!"undertow".equals(server)) {
-                    try (ForkedApp app = startSessionFork(server, "none", prefixMode)) {
-                        app.runHttpTest("se/" + server + "-nolistener-create", "/create-session?ttl=1&bind=false");
-                        String cov2 = app.runHttpTest("se/" + server + "-nolistener-wait", "/sleep?ms=2400");
-                        assertFalse(label + " listener-free background expiry must not contaminate W2: " + cov2
-                                + "\nlog:\n" + readFile(app.log),
-                                cov2.contains("contaminated"));
-                        assertTrue(label + " listener-free background expiry must keep asyncExecutors=true: "
-                                + app.lastHello + "\nlog:\n" + readFile(app.log),
-                                parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
-                    }
+                // 3. Background session expiry with NO app listeners across Tomcat, Jetty, and Undertow
+                //    -> ZERO false latch!
+                try (ForkedApp app = startSessionFork(server, "none", prefixMode)) {
+                    app.runHttpTest("se/" + server + "-nolistener-create", "/create-session?ttl=1&bind=false");
+                    String cov2 = app.runHttpTest("se/" + server + "-nolistener-wait", "/sleep?ms=2400");
+                    assertFalse(label + " listener-free background expiry must not contaminate W2: " + cov2
+                            + "\nlog:\n" + readFile(app.log),
+                            cov2.contains("contaminated"));
+                    assertTrue(label + " listener-free background expiry must keep asyncExecutors=true: "
+                            + app.lastHello + "\nlog:\n" + readFile(app.log),
+                            parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
                 }
             }
         }

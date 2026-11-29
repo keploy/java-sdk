@@ -656,6 +656,22 @@ public class ForkedAsyncAndHonestyTest {
                             covDef.contains("windowCut"));
                     assertTrue(label + " /async-dispatch-deferred must keep asyncExecutors=true: " + app.lastHello,
                             parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+
+                    if ("undertow".equals(server)) {
+                        // 2c. Undertow 2.2 background session expiry (InMemorySessionManager$SessionImpl$2#run
+                        //     dispatching $2$1 onto XnioWorker.execute from the XNIO timer outside any window)
+                        //     must keep asyncExecutors=true with zero contamination.
+                        String covSess = app.runHttpTest("ac/ut22-session-create", "/session-expire", "session-armed");
+                        assertFalse(label + " /session-expire must not contaminate: " + covSess,
+                                covSess.contains("contaminated"));
+                        Thread.sleep(2200L);
+                        String covAfter = app.runHttpTest("ac/ut22-session-after-expiry", "/clean");
+                        assertFalse(label + " window after Undertow 2.2 session expiry must be clean: " + covAfter,
+                                covAfter.contains("contaminated"));
+                        assertTrue(label + " Undertow 2.2 session expiry must keep asyncExecutors=true: "
+                                + app.lastHello,
+                                parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+                    }
                 }
             }
 
@@ -1128,6 +1144,27 @@ public class ForkedAsyncAndHonestyTest {
                         cov.contains("contaminated"));
                 assertTrue("in-window XnioWorker.execute must capture JakartaAsyncTail IN-WINDOW: " + cov,
                         cov.contains("\"" + tailPath + "\""));
+            }
+            // (c1b) Undertow 2.3 background session expiry (InMemorySessionManager$SessionImpl$2#run
+            //       dispatching $2$1 onto XnioWorker.execute from the XNIO timer outside any window)
+            //       must keep asyncExecutors=true and clean windows in both modes, while an app's
+            //       own outside-window XnioWorker.execute still latches asyncExecutors=false.
+            for (boolean pm : new boolean[] {true, false}) {
+                try (ForkedApp app = startJakartaIsolatedFork(serverName + "-session-expiry", outDir, libDir, depsDir,
+                        fqcn, "2000", pm, null)) {
+                    app.runHttpTest("jk/ut-sess-warm", "/clean");
+                    assertTrue("Undertow 2.3 baseline must keep asyncExecutors=true: " + app.lastHello,
+                            parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+                    String covCreate = app.runHttpTest("jk/ut-sess-create", "/session-expire");
+                    assertFalse("Undertow 2.3 /session-expire must not contaminate (prefix=" + pm + "): " + covCreate,
+                            covCreate.contains("contaminated"));
+                    Thread.sleep(2200L);
+                    String covAfter = app.runHttpTest("jk/ut-sess-after-expiry", "/clean");
+                    assertFalse("Undertow 2.3 window after session expiry must be clean (prefix=" + pm + "): "
+                            + covAfter, covAfter.contains("contaminated"));
+                    assertTrue("Undertow 2.3 session expiry must keep asyncExecutors=true (prefix=" + pm + "): "
+                            + app.lastHello, parseHello(app.lastHello).get("asyncExecutors").getAsBoolean());
+                }
             }
             // (c2) Outside-window XnioWorker.execute at startup must latch asyncExecutors=false.
             try (ForkedApp app = startJakartaIsolatedFork(serverName + "-xnio-boot", outDir, libDir, depsDir, fqcn,
@@ -1622,6 +1659,11 @@ public class ForkedAsyncAndHonestyTest {
                 + "                    try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n"
                 + "                    JakartaAsyncTail.ran();\n"
                 + "                });\n"
+                + "            }\n"
+                + "            if (\"/session-expire\".equals(path)) {\n"
+                + "                jakarta.servlet.http.HttpSession s = req.getSession(true);\n"
+                + "                s.setMaxInactiveInterval(1);\n"
+                + "                s.setAttribute(\"k\", \"v\");\n"
                 + "            }\n"
                 + "            if (\"/xnio-io-after\".equals(path)) {\n"
                 + "                WORKER.getIoThread().executeAfter(() -> JakartaAsyncTail.ran(), ms, TimeUnit.MILLISECONDS);\n"
