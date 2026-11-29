@@ -152,6 +152,38 @@ final class ServerEntries implements ClassFileTransformer {
         // Boot 3 Servlet MVC autoconfig; latch on first reactive multipart call.
         addLatchOnCall("org/springframework/http/codec/multipart/DefaultPartHttpMessageReader",
                 "spring-reactive-multipart", "read", "setBlockingOperationScheduler");
+        // Dropwizard / Metrics / Jersey classes loaded unconditionally at server
+        // bootstrap even on synchronous-only REST apps; latch on first actual
+        // async, scheduled, parallel, or streaming invocation.
+        // - metrics-core ScheduledReporter.java: schedules periodic report() ticks
+        //   via ScheduledExecutorService.scheduleWithFixedDelay only when start() runs.
+        addLatchOnCall("com/codahale/metrics/ScheduledReporter",
+                "dropwizard-metrics-scheduled-reporter", "start", "getScheduledFuture");
+        // - metrics-healthchecks AsyncHealthCheckDecorator.java: referenced by
+        //   HealthCheckRegistry.register(); only schedules periodic @Async health
+        //   checks when constructed or run.
+        addLatchOnCall("com/codahale/metrics/health/AsyncHealthCheckDecorator",
+                "dropwizard-async-healthcheck", "<init>", "run");
+        // - metrics-healthchecks HealthCheckRegistry.java: instantiated on every
+        //   Dropwizard Environment; sync runHealthChecks() runs inline, while
+        //   runHealthChecks(ExecutorService[, HealthCheckFilter]) submits tasks.
+        addLatchOnCall("com/codahale/metrics/health/HealthCheckRegistry",
+                "dropwizard-parallel-healthcheck",
+                "runHealthChecks(Ljava/util/concurrent/ExecutorService;");
+        // - dropwizard-servlets LogConfigurationTask.java: registered unconditionally
+        //   on AdminEnvironment; creates/schedules its java.util.Timer only when
+        //   getTimer() is called by a timed POST /tasks/log-level invocation.
+        addLatchOnCall("io/dropwizard/servlets/tasks/LogConfigurationTask",
+                "dropwizard-log-level-timer", "getTimer");
+        // - jersey-server ChunkedOutput.java: loaded by Jersey's ChunkedResponseWriter
+        //   even when no resource uses async chunked streaming; latches on write/flush/bind.
+        addLatchOnCall("org/glassfish/jersey/server/ChunkedOutput",
+                "jersey-chunked-output", "write", "flushQueue", "setContext");
+        // - jersey-server JerseyRequestTimeoutHandler.java: loaded by Jersey's servlet
+        //   container on startup; schedules ScheduledExecutorService timeout callbacks
+        //   only when an async response invokes suspend() or setSuspendTimeout().
+        addLatchOnCall("org/glassfish/jersey/server/internal/JerseyRequestTimeoutHandler",
+                "jersey-async-timeout", "suspend", "setSuspendTimeout");
     }
 
     private static void addLatchOnCall(String className, String label, String... methods) {
@@ -553,7 +585,19 @@ final class ServerEntries implements ClassFileTransformer {
                     "org/springframework/boot/web/embedded/tomcat/TomcatWebServer$1",
                     "org/springframework/context/support/AbstractApplicationContext$1",
                     "org/springframework/context/support/DefaultLifecycleProcessor",
-                    "org/springframework/jmx/support/ConnectorServerFactoryBean$1")));
+                    "org/springframework/jmx/support/ConnectorServerFactoryBean$1",
+                    // Spring Framework 5.3.x (spring-core, ConcurrentLruCache.java): private
+                    // ConcurrentLinkedDeque<K> queue under ReentrantReadWriteLock used
+                    // synchronously in get()/remove()/clear() for LRU key eviction order only;
+                    // never exposed to or drained by any executor or background thread.
+                    "org/springframework/util/ConcurrentLruCache",
+                    // Logback (logback-core, AsyncAppenderBase.java): Dropwizard's default
+                    // async logging wrapper; Worker.run() drains BlockingQueue<E> of logging
+                    // events into AppenderAttachableImpl.appendLoopOnAppenders only (same
+                    // logging-only sink category as Tomcat AsyncFileHandler$LoggerExecutorService
+                    // and Jetty AsyncRequestLogWriter$WriterThread).
+                    "ch/qos/logback/core/AsyncAppenderBase",
+                    "ch/qos/logback/core/AsyncAppenderBase$Worker")));
 
     static Set<String> allowlistedDispatchClasses() {
         return ALLOWLISTED_DISPATCH_CLASSES;
@@ -2368,7 +2412,7 @@ final class ServerEntries implements ClassFileTransformer {
                     String[] exceptions) {
                 MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
                 if (mv == null || (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0
-                        || !latchEntry.methods.contains(name)) {
+                        || !latchEntry.matches(name, descriptor)) {
                     return mv;
                 }
                 found[0] = true;
@@ -3468,6 +3512,19 @@ final class ServerEntries implements ClassFileTransformer {
         private LatchEntry(String label, Set<String> methods) {
             this.label = label;
             this.methods = Collections.unmodifiableSet(methods);
+        }
+
+        boolean matches(String name, String descriptor) {
+            if (methods.contains(name)) {
+                return true;
+            }
+            String sig = name + descriptor;
+            for (String pattern : methods) {
+                if (pattern.indexOf('(') >= 0 && sig.startsWith(pattern)) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
