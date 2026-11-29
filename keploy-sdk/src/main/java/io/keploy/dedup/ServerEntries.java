@@ -51,6 +51,7 @@ final class ServerEntries implements ClassFileTransformer {
     static final String RENAMED = "keploy$request$";
     static final String JOB_RENAMED = "keploy$job$";
     static final String ASYNC_RENAMED = "keploy$async$";
+    static final String SESSION_LISTENER_BRIDGE_PREFIX = "keploy$sessionListener$";
     private static final String JAVAX_ASYNC_CONTEXT = "javax/servlet/AsyncContext";
     private static final String JAKARTA_ASYNC_CONTEXT = "jakarta/servlet/AsyncContext";
     private static final String ASYNC_CONTEXT_START_DESC = "(Ljava/lang/Runnable;)V";
@@ -736,6 +737,86 @@ final class ServerEntries implements ClassFileTransformer {
         return Collections.unmodifiableMap(m);
     }
 
+    // Container session-listener dispatch classes (Tomcat 8.5/9/10.1/11,
+    // Jetty 9.4/11/12.0/12.1 + ee8/ee9/core, Undertow 2.2/2.3). Background
+    // session expiry timers (HouseKeeper, SessionInactivityTimer,
+    // ContainerBackgroundProcessor, InMemorySessionManager) invoke user
+    // session listeners through these classes outside any request window;
+    // wrapping each listener invokeinterface site into RequestGate.enterSessionListener
+    // contaminates overlapping windows and latches asyncExecutors=false while
+    // leaving in-request session.invalidate() and no-listener expiries clean.
+    private static final Set<String> SESSION_LISTENER_DISPATCH_CLASSES = setOf(
+            "org/apache/catalina/session/StandardSession",
+            "org/eclipse/jetty/server/session/SessionHandler",
+            "org/eclipse/jetty/server/session/Session",
+            "org/eclipse/jetty/ee11/servlet/SessionHandler",
+            "org/eclipse/jetty/ee10/servlet/SessionHandler",
+            "org/eclipse/jetty/ee9/nested/SessionHandler",
+            "org/eclipse/jetty/ee8/nested/SessionHandler",
+            "org/eclipse/jetty/session/AbstractSessionManager",
+            "org/eclipse/jetty/session/ManagedSession",
+            "io/undertow/servlet/core/ApplicationListeners",
+            "io/undertow/servlet/core/SessionListenerBridge",
+            "io/undertow/servlet/handlers/SessionRestoringHandler",
+            "io/undertow/server/session/SessionListeners"
+    );
+
+    // The dispatch classes whose own bytes must carry a listener call site:
+    // one loaded without any is a version whose dispatch moved, and fails
+    // closed. Jetty 12's ee8/ee9 nested SessionHandler has none of its own: it
+    // dispatches in its nested CoreSessionManager, which must carry them.
+    private static final Set<String> SESSION_LISTENER_REQUIRED_CLASSES = requiredSessionListenerClasses();
+
+    private static Set<String> requiredSessionListenerClasses() {
+        Set<String> required = new HashSet<>(SESSION_LISTENER_DISPATCH_CLASSES);
+        for (String ee : new String[] {"ee8", "ee9"}) {
+            String outer = "org/eclipse/jetty/" + ee + "/nested/SessionHandler";
+            required.remove(outer);
+            required.add(outer + "$CoreSessionManager");
+        }
+        return Collections.unmodifiableSet(required);
+    }
+
+    private static final Map<String, Set<String>> SERVLET_SESSION_LISTENER_METHODS =
+            buildServletSessionListenerMethods();
+    private static final Map<String, Set<String>> CONTAINER_SESSION_LISTENER_METHODS =
+            buildContainerSessionListenerMethods();
+
+    private static Map<String, Set<String>> buildServletSessionListenerMethods() {
+        Map<String, Set<String>> m = new HashMap<>();
+        Set<String> lifecycle = setOf("sessionDestroyed", "sessionCreated");
+        Set<String> attr = setOf("attributeAdded", "attributeRemoved", "attributeReplaced");
+        Set<String> binding = setOf("valueBound", "valueUnbound");
+        Set<String> activation = setOf("sessionWillPassivate", "sessionDidActivate");
+        // A session id changes on a thread outside any request too: Tomcat's
+        // cluster managers apply a peer's CHANGE_SESSION_ID on their receiver.
+        Set<String> id = setOf("sessionIdChanged");
+        m.put("javax/servlet/http/HttpSessionIdListener", id);
+        m.put("jakarta/servlet/http/HttpSessionIdListener", id);
+        m.put("javax/servlet/http/HttpSessionListener", lifecycle);
+        m.put("jakarta/servlet/http/HttpSessionListener", lifecycle);
+        m.put("javax/servlet/http/HttpSessionAttributeListener", attr);
+        m.put("jakarta/servlet/http/HttpSessionAttributeListener", attr);
+        m.put("javax/servlet/http/HttpSessionBindingListener", binding);
+        m.put("jakarta/servlet/http/HttpSessionBindingListener", binding);
+        m.put("javax/servlet/http/HttpSessionActivationListener", activation);
+        m.put("jakarta/servlet/http/HttpSessionActivationListener", activation);
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static Map<String, Set<String>> buildContainerSessionListenerMethods() {
+        Map<String, Set<String>> m = new HashMap<>();
+        m.put("org/apache/catalina/SessionListener", setOf("sessionEvent"));
+        m.put("org/eclipse/jetty/server/Session$LifeCycleListener",
+                setOf("onSessionDestroyed", "onSessionCreated", "onSessionIdChanged"));
+        m.put("org/eclipse/jetty/server/Session$ValueListener",
+                setOf("onSessionAttributeUpdate", "onSessionActivation", "onSessionPassivation"));
+        m.put("io/undertow/server/session/SessionListener",
+                setOf("sessionDestroyed", "sessionCreated", "attributeAdded", "attributeRemoved",
+                        "attributeUpdated", "sessionIdChanged"));
+        return Collections.unmodifiableMap(m);
+    }
+
     private static Set<String> setOf(String... values) {
         return Collections.unmodifiableSet(new HashSet<>(Arrays.asList(values)));
     }
@@ -749,6 +830,9 @@ final class ServerEntries implements ClassFileTransformer {
     // Implementations of javax/jakarta AsyncContext whose start(Runnable) was
     // hooked on load, by their loader: re-applied on retransform.
     private final Map<ClassLoader, Set<String>> asyncContextHooked = new WeakHashMap<>();
+    // Container session-listener dispatch classes rewritten on load, by their
+    // loader: re-applied on retransform.
+    private final Map<ClassLoader, Set<String>> sessionListenerHooked = new WeakHashMap<>();
     // Whether servers' requests count (END waits for them); jobs' runs
     // count either way.
     private final boolean requests;
@@ -987,13 +1071,21 @@ final class ServerEntries implements ClassFileTransformer {
             }
             byte[] currentBytes = classfileBuffer;
             boolean hookedAsyncContext = false;
+            boolean hookedSessionListener = false;
             if (className != null && !isInternalOrAgentClass(className)) {
                 byte[] asyncCtxWrapped = maybeHookAsyncContextStart(loader, className, protectionDomain, currentBytes);
                 if (asyncCtxWrapped != null) {
                     currentBytes = asyncCtxWrapped;
                     hookedAsyncContext = true;
                 }
+                byte[] sessionWrapped = maybeHookSessionListenerDispatch(loader, className, protectionDomain,
+                        currentBytes);
+                if (sessionWrapped != null) {
+                    currentBytes = sessionWrapped;
+                    hookedSessionListener = true;
+                }
             }
+            boolean hookedAny = hookedAsyncContext || hookedSessionListener;
             if (shouldRewriteExecutorCalls(className)) {
                 scanUnhookedReferences(className, currentBytes, false, false);
                 if (!canAccessGate(loader, protectionDomain)) {
@@ -1003,7 +1095,7 @@ final class ServerEntries implements ClassFileTransformer {
                         appRewriteFailed = true;
                     }
                     scanUnhookedReferences(className, currentBytes, true, true);
-                    return hookedAsyncContext ? currentBytes : null;
+                    return hookedAny ? currentBytes : null;
                 }
                 try {
                     byte[] updated = wrapExecutorCalls(currentBytes);
@@ -1011,11 +1103,11 @@ final class ServerEntries implements ClassFileTransformer {
                         recordRewritten(loader, className);
                         return updated;
                     }
-                    return hookedAsyncContext ? currentBytes : null;
+                    return hookedAny ? currentBytes : null;
                 } catch (Throwable t) {
                     appRewriteFailed = true;
                     LOGGER.log(Level.FINE, "Keploy dedup skipped executor call-site wrap for " + className, t);
-                    return hookedAsyncContext ? currentBytes : null;
+                    return hookedAny ? currentBytes : null;
                 }
             } else if (className != null && !isInternalOrAgentClass(className)) {
                 // Fail-closed read-only constant-pool scan of EVERY non-JDK,
@@ -1027,7 +1119,7 @@ final class ServerEntries implements ClassFileTransformer {
                 scanUnhookedReferences(className, currentBytes, !isKnownMessagingPoolWrapper(className),
                         checkDispatch);
             }
-            return hookedAsyncContext ? currentBytes : null;
+            return hookedAny ? currentBytes : null;
         }
         // With the wait off, servers are left as they are, and so no task
         // counts as a request's; the executors still count a task a job's
@@ -1095,6 +1187,254 @@ final class ServerEntries implements ClassFileTransformer {
         } else if ("kafka".equals(entry.job) || "listener".equals(entry.job)) {
             listenerHookFailed = true;
         }
+    }
+
+    private void recordSessionListenerHooked(ClassLoader loader, String className) {
+        synchronized (sessionListenerHooked) {
+            Set<String> names = sessionListenerHooked.get(loader);
+            if (names == null) {
+                names = new HashSet<>();
+                sessionListenerHooked.put(loader, names);
+            }
+            names.add(className);
+        }
+    }
+
+    private boolean wasSessionListenerHooked(ClassLoader loader, String className) {
+        if (className == null) {
+            return false;
+        }
+        synchronized (sessionListenerHooked) {
+            Set<String> names = sessionListenerHooked.get(loader);
+            return names != null && names.contains(className);
+        }
+    }
+
+    private static boolean isSessionListenerPrimaryClass(String className) {
+        return SESSION_LISTENER_REQUIRED_CLASSES.contains(className);
+    }
+
+    private static boolean isSessionListenerTargetClass(String className) {
+        if (SESSION_LISTENER_DISPATCH_CLASSES.contains(className)) {
+            return true;
+        }
+        int dollar = className.indexOf('$');
+        return dollar > 0 && SESSION_LISTENER_DISPATCH_CLASSES.contains(className.substring(0, dollar));
+    }
+
+    private byte[] maybeHookSessionListenerDispatch(ClassLoader loader, String className,
+            ProtectionDomain protectionDomain, byte[] classfileBuffer) {
+        if (classfileBuffer == null || classfileBuffer.length < 16 || !isSessionListenerTargetClass(className)) {
+            return null;
+        }
+        boolean required = isSessionListenerPrimaryClass(className);
+        String name = className.replace('/', '.');
+        try {
+            if (isInterface(classfileBuffer)) {
+                return null;
+            }
+            if (carriesSessionListenerChange(classfileBuffer)) {
+                recordSessionListenerHooked(loader, className);
+                return null;
+            }
+            byte[] wrapped = wrapSessionListenerDispatch(classfileBuffer);
+            if (wrapped == null) {
+                if (required) {
+                    asyncHookFailed = true;
+                    LOGGER.log(Level.WARNING, "Keploy dedup could not find session-listener dispatch call sites in "
+                            + name + "; declaring asyncExecutors=false");
+                }
+                return null;
+            }
+            if (!canAccessGate(loader, protectionDomain)) {
+                asyncHookFailed = true;
+                LOGGER.log(Level.WARNING, "Keploy dedup cannot hook session-listener dispatch on " + name
+                        + ": its loader/module cannot access keploy-sdk.jar");
+                return null;
+            }
+            recordSessionListenerHooked(loader, className);
+            LOGGER.log(Level.INFO, "Keploy dedup guards background session listeners (" + name + ")");
+            return wrapped;
+        } catch (Throwable t) {
+            asyncHookFailed = true;
+            LOGGER.log(Level.WARNING, "Keploy dedup could not hook session-listener dispatch on " + name, t);
+            return null;
+        }
+    }
+
+    static boolean carriesSessionListenerChange(byte[] classfile) {
+        final boolean[] carries = {false};
+        new ClassReader(classfile).accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                    String[] exceptions) {
+                if (name != null && name.startsWith(SESSION_LISTENER_BRIDGE_PREFIX)) {
+                    carries[0] = true;
+                }
+                return null;
+            }
+        }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        return carries[0];
+    }
+
+    private static final class SessionListenerBridgeSpec {
+        final String bridgeName;
+        final String bridgeDesc;
+        final String owner;
+        final String methodName;
+        final String methodDesc;
+        final boolean containerNative;
+        final Type[] argTypes;
+
+        SessionListenerBridgeSpec(String bridgeName, String bridgeDesc, String owner, String methodName,
+                String methodDesc, boolean containerNative, Type[] argTypes) {
+            this.bridgeName = bridgeName;
+            this.bridgeDesc = bridgeDesc;
+            this.owner = owner;
+            this.methodName = methodName;
+            this.methodDesc = methodDesc;
+            this.containerNative = containerNative;
+            this.argTypes = argTypes;
+        }
+    }
+
+    private static Boolean lookupSessionListenerNativeFlag(String owner, String methodName) {
+        Set<String> servletMethods = SERVLET_SESSION_LISTENER_METHODS.get(owner);
+        if (servletMethods != null && servletMethods.contains(methodName)) {
+            return Boolean.FALSE;
+        }
+        Set<String> containerMethods = CONTAINER_SESSION_LISTENER_METHODS.get(owner);
+        if (containerMethods != null && containerMethods.contains(methodName)) {
+            return Boolean.TRUE;
+        }
+        return null;
+    }
+
+    static byte[] wrapSessionListenerDispatch(byte[] classfile) {
+        ClassReader reader = new ClassReader(classfile);
+        ClassWriter writer = new ClassWriter(reader, 0);
+        final String[] ownerHolder = {null};
+        final int[] versionHolder = {0};
+        final Map<String, SessionListenerBridgeSpec> bridges = new java.util.LinkedHashMap<>();
+        final boolean[] rewroteAny = {false};
+
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public void visit(int version, int access, String name, String signature, String superName,
+                    String[] interfaces) {
+                versionHolder[0] = version & 0xFFFF;
+                ownerHolder[0] = name;
+                super.visit(version, access, name, signature, superName, interfaces);
+            }
+
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                    String[] exceptions) {
+                MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                if (mv == null || (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0
+                        || (name != null && name.startsWith(SESSION_LISTENER_BRIDGE_PREFIX))) {
+                    return mv;
+                }
+                return new MethodVisitor(Opcodes.ASM9, mv) {
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String mName, String mDesc,
+                            boolean isInterface) {
+                        if (opcode == Opcodes.INVOKEINTERFACE && isInterface) {
+                            Boolean containerNative = lookupSessionListenerNativeFlag(owner, mName);
+                            if (containerNative != null && Type.getReturnType(mDesc).getSort() == Type.VOID) {
+                                Type[] argTypes = Type.getArgumentTypes(mDesc);
+                                boolean allRef = true;
+                                for (Type t : argTypes) {
+                                    int sort = t.getSort();
+                                    if (sort != Type.OBJECT && sort != Type.ARRAY) {
+                                        allRef = false;
+                                        break;
+                                    }
+                                }
+                                if (allRef) {
+                                    String key = owner + "#" + mName + mDesc + "#" + containerNative;
+                                    SessionListenerBridgeSpec spec = bridges.get(key);
+                                    if (spec == null) {
+                                        String bridgeName = SESSION_LISTENER_BRIDGE_PREFIX + bridges.size();
+                                        String bridgeDesc = "(L" + owner + ";" + mDesc.substring(1);
+                                        spec = new SessionListenerBridgeSpec(bridgeName, bridgeDesc, owner, mName,
+                                                mDesc, containerNative.booleanValue(), argTypes);
+                                        bridges.put(key, spec);
+                                    }
+                                    rewroteAny[0] = true;
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, ownerHolder[0], spec.bridgeName,
+                                            spec.bridgeDesc, false);
+                                    return;
+                                }
+                            }
+                        }
+                        super.visitMethodInsn(opcode, owner, mName, mDesc, isInterface);
+                    }
+                };
+            }
+
+            @Override
+            public void visitEnd() {
+                int classVersion = versionHolder[0];
+                for (SessionListenerBridgeSpec spec : bridges.values()) {
+                    emitSessionListenerBridge(cv, spec, classVersion);
+                }
+                super.visitEnd();
+            }
+        }, 0);
+
+        return rewroteAny[0] ? writer.toByteArray() : null;
+    }
+
+    private static void emitSessionListenerBridge(ClassVisitor cv, SessionListenerBridgeSpec spec, int classVersion) {
+        int argc = spec.argTypes.length;
+        int tokenSlot = argc + 1;
+        int exSlot = argc + 2;
+        MethodVisitor mv = cv.visitMethod(
+                Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+                spec.bridgeName, spec.bridgeDesc, null, null);
+        mv.visitCode();
+        Label tryStart = new Label();
+        Label tryEnd = new Label();
+        Label catchAll = new Label();
+        mv.visitTryCatchBlock(tryStart, tryEnd, catchAll, null);
+
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitLdcInsn(spec.methodName);
+        mv.visitInsn(spec.containerNative ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, GATE, "enterSessionListener",
+                "(Ljava/lang/Object;Ljava/lang/String;Z)Ljava/lang/Object;", false);
+        mv.visitVarInsn(Opcodes.ASTORE, tokenSlot);
+
+        mv.visitLabel(tryStart);
+        for (int i = 0; i <= argc; i++) {
+            mv.visitVarInsn(Opcodes.ALOAD, i);
+        }
+        mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, spec.owner, spec.methodName, spec.methodDesc, true);
+        mv.visitLabel(tryEnd);
+
+        mv.visitVarInsn(Opcodes.ALOAD, tokenSlot);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, GATE, "exitSessionListener", "(Ljava/lang/Object;)V", false);
+        mv.visitInsn(Opcodes.RETURN);
+
+        mv.visitLabel(catchAll);
+        if (classVersion >= Opcodes.V1_6) {
+            Object[] frameLocals = new Object[argc + 2];
+            frameLocals[0] = spec.owner;
+            for (int i = 0; i < argc; i++) {
+                frameLocals[i + 1] = spec.argTypes[i].getInternalName();
+            }
+            frameLocals[argc + 1] = "java/lang/Object";
+            mv.visitFrame(Opcodes.F_FULL, frameLocals.length, frameLocals,
+                    1, new Object[] {"java/lang/Throwable"});
+        }
+        mv.visitVarInsn(Opcodes.ASTORE, exSlot);
+        mv.visitVarInsn(Opcodes.ALOAD, tokenSlot);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, GATE, "exitSessionListener", "(Ljava/lang/Object;)V", false);
+        mv.visitVarInsn(Opcodes.ALOAD, exSlot);
+        mv.visitInsn(Opcodes.ATHROW);
+        mv.visitMaxs(Math.max(3, argc + 1), argc + 3);
+        mv.visitEnd();
     }
 
     private void recordRewritten(ClassLoader loader, String className) {
@@ -1642,6 +1982,21 @@ final class ServerEntries implements ClassFileTransformer {
                 } catch (Throwable t) {
                     asyncHookFailed = true;
                     LOGGER.log(Level.WARNING, "Keploy dedup could not re-hook AsyncContext.start on " + className, t);
+                }
+            }
+            if (wasSessionListenerHooked(loader, className)) {
+                try {
+                    if (!carriesSessionListenerChange(currentBytes)) {
+                        byte[] wrapped = wrapSessionListenerDispatch(currentBytes);
+                        if (wrapped != null) {
+                            currentBytes = wrapped;
+                            changedAny = true;
+                        }
+                    }
+                } catch (Throwable t) {
+                    asyncHookFailed = true;
+                    LOGGER.log(Level.WARNING, "Keploy dedup could not re-hook session listener dispatch on "
+                            + className, t);
                 }
             }
             if (wasRewritten(loader, className)) {

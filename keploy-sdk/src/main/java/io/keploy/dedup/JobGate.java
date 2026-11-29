@@ -101,7 +101,7 @@ public final class JobGate {
      * No-op when Keploy is unarmed.
      *
      * @param job the object whose {@code run()} runs the job
-     * @param kind "quartz", "scheduled", "kafka", or "listener"
+     * @param kind "quartz", "scheduled", "kafka", "listener", or "session-listener"
      * @return the token to pass to {@link #exit(Object)} when it is done
      */
     public static Object enter(Object job, String kind) {
@@ -125,6 +125,13 @@ public final class JobGate {
                 // whose window already closed; fail closed on asyncExecutors.
                 KeployDedupAgent.noteObservedUntrackedAsyncLibrary(
                         "scheduled job (" + run.name + ")", true);
+            } else if ("session-listener".equals(kind)) {
+                // A container session-expiry listener firing outside any tracked
+                // request or job may be executing application cleanup for a
+                // session created by an earlier HTTP test; fail closed on
+                // asyncExecutors in addition to contaminating overlapping windows.
+                KeployDedupAgent.noteObservedUntrackedAsyncLibrary(
+                        "session listener outside request window (" + run.name + ")", true);
             }
         } catch (Throwable t) {
             // The job runs on. A run counted as going on before this (an
@@ -390,6 +397,9 @@ public final class JobGate {
     static String name(Object job, String kind) {
         if ("kafka".equals(kind) || "listener".equals(kind)) {
             return cachedListenerName(job, kind);
+        }
+        if ("session-listener".equals(kind) && job instanceof String) {
+            return kind + ":" + job;
         }
         String name;
         try {

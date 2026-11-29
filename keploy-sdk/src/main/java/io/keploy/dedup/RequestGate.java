@@ -94,6 +94,29 @@ public final class RequestGate {
     // keeps marking every subsequent window "armed-mid-flight" until exit().
     private static final Object UNARMED_TOKEN = new Object();
     private static final LongAdder UNARMED_IN_FLIGHT = new LongAdder();
+
+    // Exact container-internal listener bridge classes skipped ONLY on
+    // container-native listener interfaces (never on Servlet HttpSession*Listener
+    // interfaces), because these bridges either delegate into hooked Servlet
+    // session listener dispatchers or perform container-only SSO bookkeeping.
+    private static final Set<String> INTERNAL_CONTAINER_SESSION_LISTENERS = Collections.unmodifiableSet(
+            new java.util.HashSet<>(java.util.Arrays.asList(
+                    "io.undertow.servlet.core.SessionListenerBridge",
+                    "org.eclipse.jetty.ee11.servlet.SessionHandler",
+                    "org.eclipse.jetty.ee10.servlet.SessionHandler",
+                    "org.eclipse.jetty.ee9.nested.SessionHandler",
+                    "org.eclipse.jetty.ee8.nested.SessionHandler",
+                    "org.apache.catalina.authenticator.SingleSignOnListener"
+            )));
+
+    // Exact container-internal Servlet session listener classes auto-registered
+    // by default container initializers (e.g. Tomcat's WsSci in Spring Boot and
+    // standalone Tomcat) skipped ONLY on exact class name (never subclasses) so
+    // listener-free session expiry does not falsely contaminate or latch.
+    private static final Set<String> INTERNAL_SERVLET_SESSION_LISTENERS = Collections.unmodifiableSet(
+            new java.util.HashSet<>(java.util.Arrays.asList(
+                    "org.apache.tomcat.websocket.server.WsSessionListener"
+            )));
     // Timestamp of the last unarmed async hand-off (zero-allocation, zero
     // wrapping) so windows opened shortly after arming still carry
     // armed-mid-flight even if the initiating unarmed request already exited.
@@ -555,6 +578,7 @@ public final class RequestGate {
         unarmedEntered = false;
         pendingArmedMidFlight = false;
         lastUnarmedHandOffNanos = 0L;
+        UNARMED_REQUEST_DEPTH.remove();
         ARMED_MID_FLIGHT_CONSUMED.set(false);
         externalUntrackedTailPending = false;
         externalUntrackedTailExpiresAtNanos = 0L;
@@ -5663,6 +5687,70 @@ public final class RequestGate {
         public String toString() {
             return String.valueOf(task);
         }
+    }
+
+    /**
+     * Guards a container session-listener invocation (e.g.
+     * {@code HttpSessionListener.sessionDestroyed},
+     * {@code HttpSessionAttributeListener.attributeRemoved},
+     * {@code HttpSessionBindingListener.valueUnbound}). When invoked on a
+     * thread already inside a tracked request/dispatch or tracked job (such as
+     * synchronous {@code session.invalidate()} inside a handler), returns
+     * {@code null} with zero latch and zero contamination. When invoked on a
+     * background expiry thread outside any tracked request or job, enters
+     * {@link JobGate} so overlapping test windows are marked contaminated and
+     * latches {@code asyncExecutors=false}.
+     *
+     * @param listener the session listener instance being invoked
+     * @param eventName the listener method name (e.g. {@code "sessionDestroyed"})
+     * @param containerNative {@code true} for container-native listener
+     *        interfaces where exact container-internal bridge listeners are
+     *        skipped; {@code false} for standard Servlet session listener
+     *        interfaces
+     * @return a token to pass to {@link #exitSessionListener(Object)}, or
+     *         {@code null} when no background tracking was needed
+     */
+    public static Object enterSessionListener(Object listener, String eventName, boolean containerNative) {
+        if (listener == null) {
+            return null;
+        }
+        String listenerClass = listener.getClass().getName();
+        if (containerNative && INTERNAL_CONTAINER_SESSION_LISTENERS.contains(listenerClass)) {
+            return null;
+        }
+        if (!containerNative && INTERNAL_SERVLET_SESSION_LISTENERS.contains(listenerClass)) {
+            return null;
+        }
+        if (isInsideUnarmedRequest()) {
+            return null;
+        }
+        String label = (eventName == null || eventName.isEmpty())
+                ? listenerClass
+                : listenerClass + "#" + eventName;
+        if (!armed) {
+            KeployDedupAgent.noteObservedUntrackedAsyncLibrary(
+                    "session listener outside request window (" + label + ")", false);
+            return enterUnarmed();
+        }
+        if (INSIDE.get() != null
+                || JobGate.runningAttribution() != null
+                || JobGate.expiredRunningName() != null) {
+            return null;
+        }
+        return JobGate.enter(label, "session-listener");
+    }
+
+    /**
+     * Completes a background session-listener run started by
+     * {@link #enterSessionListener(Object, String, boolean)}.
+     *
+     * @param token the token returned by {@code enterSessionListener}, or {@code null}
+     */
+    public static void exitSessionListener(Object token) {
+        if (token == null) {
+            return;
+        }
+        JobGate.exit(token);
     }
 
     private static final class HandedSupplier<T> extends Hand implements Supplier<T> {
