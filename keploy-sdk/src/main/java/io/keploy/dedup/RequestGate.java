@@ -110,12 +110,18 @@ public final class RequestGate {
             )));
 
     // Exact container-internal Servlet session listener classes auto-registered
-    // by default container initializers (e.g. Tomcat's WsSci in Spring Boot and
-    // standalone Tomcat) skipped ONLY on exact class name (never subclasses) so
-    // listener-free session expiry does not falsely contaminate or latch.
+    // by default container initializers skipped ONLY on exact class name (never
+    // subclasses) so listener-free session expiry does not falsely contaminate or
+    // latch: Tomcat's WsSci (Spring Boot and standalone Tomcat) registers
+    // WsSessionListener; Undertow's JSR-356 Bootstrap (any deployment with a
+    // WebSocketDeploymentInfo, which Spring Boot's starter-undertow adds by
+    // default) registers JsrWebSocketFilter$LogoutListener, whose sessionDestroyed
+    // only queues close frames (WebSockets.sendClose, no callback) on the
+    // session's stored WebSocket channels (undertow-websockets-jsr 2.2.37 / 2.3.18).
     private static final Set<String> INTERNAL_SERVLET_SESSION_LISTENERS = Collections.unmodifiableSet(
             new java.util.HashSet<>(java.util.Arrays.asList(
-                    "org.apache.tomcat.websocket.server.WsSessionListener"
+                    "org.apache.tomcat.websocket.server.WsSessionListener",
+                    "io.undertow.websockets.jsr.JsrWebSocketFilter$LogoutListener"
             )));
     // Timestamp of the last unarmed async hand-off (zero-allocation, zero
     // wrapping) so windows opened shortly after arming still carry

@@ -254,6 +254,11 @@ public class SessionListenerHookTest {
                     } else if ("org.example.CustomWsSessionListener".equals(name)) {
                         raw = generateEmptySubclass("org/example/CustomWsSessionListener",
                                 "org/apache/tomcat/websocket/server/WsSessionListener");
+                    } else if ("io.undertow.websockets.jsr.JsrWebSocketFilter$LogoutListener".equals(name)) {
+                        raw = generateEmptyClass("io/undertow/websockets/jsr/JsrWebSocketFilter$LogoutListener");
+                    } else if ("org.example.CustomUndertowLogoutListener".equals(name)) {
+                        raw = generateEmptySubclass("org/example/CustomUndertowLogoutListener",
+                                "io/undertow/websockets/jsr/JsrWebSocketFilter$LogoutListener");
                     }
                     if (raw != null) {
                         Class<?> existing = findLoadedClass(name);
@@ -291,6 +296,33 @@ public class SessionListenerHookTest {
                     KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
             RequestGate.exitSessionListener(wsSubTok);
             assertFalse("subclass of WsSessionListener must contaminate window", JobGate.close().isEmpty());
+
+            // Exact Undertow JSR-356 JsrWebSocketFilter$LogoutListener (registered by Undertow's
+            // websocket Bootstrap, by default in Spring Boot's starter-undertow) is skipped on
+            // Servlet interfaces, while a subclass MUST NOT be skipped.
+            Object uLogout = wsLoader.loadClass("io.undertow.websockets.jsr.JsrWebSocketFilter$LogoutListener")
+                    .getDeclaredConstructor().newInstance();
+            Object uLogoutSub = wsLoader.loadClass("org.example.CustomUndertowLogoutListener")
+                    .getDeclaredConstructor().newInstance();
+
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            JobGate.open();
+            assertNull("exact Undertow JsrWebSocketFilter$LogoutListener must be skipped on Servlet interface",
+                    RequestGate.enterSessionListener(uLogout, "sessionDestroyed", false));
+            assertFalse("skipping Undertow LogoutListener must not latch",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+            assertTrue("skipping Undertow LogoutListener must not contaminate window",
+                    JobGate.close().isEmpty());
+
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            JobGate.open();
+            Object uLogoutSubTok = RequestGate.enterSessionListener(uLogoutSub, "sessionDestroyed", false);
+            assertNotNull("subclass of Undertow LogoutListener must NOT be skipped", uLogoutSubTok);
+            assertTrue("subclass of Undertow LogoutListener must latch asyncExecutors=false",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+            RequestGate.exitSessionListener(uLogoutSubTok);
+            assertFalse("subclass of Undertow LogoutListener must contaminate window",
+                    JobGate.close().isEmpty());
         } finally {
             RequestGate.disarm();
             KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(savedLatch);
