@@ -13,6 +13,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.Serializable;
@@ -7235,9 +7236,248 @@ public class HonestProtocolAndAsyncTest {
         hcrCls.getDeclaredMethod("runHealthChecks").invoke(hcr);
         assertFalse("sync HealthCheckRegistry.runHealthChecks() must stay clean",
                 KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+        hcrCls.getDeclaredMethod("runHealthChecks", Object.class).invoke(hcr, new Object[]{null});
+        assertFalse("sync HealthCheckRegistry.runHealthChecks(HealthCheckFilter) must stay clean",
+                KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
         hcrCls.getDeclaredMethod("runHealthChecks", ExecutorService.class).invoke(hcr, new Object[]{null});
         assertTrue("parallel HealthCheckRegistry.runHealthChecks(ExecutorService) MUST latch",
                 KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+        // 5. Two-argument HealthCheckRegistry.runHealthChecks(ExecutorService, HealthCheckFilter)
+        //    overload: kills any mutant that narrows LatchEntry.matches to the 1-arg descriptor.
+        KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+        hcrCls.getDeclaredMethod("runHealthChecks", ExecutorService.class, Object.class)
+                .invoke(hcr, new Object[]{null, null});
+        assertTrue("parallel 2-arg HealthCheckRegistry.runHealthChecks(ExecutorService, Filter) MUST latch",
+                KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+        // 6. Direct invocation of every secondary LATCH_ON_CALL method without calling
+        //    its sibling entry point (each row kills a mutant that drops that method name):
+        //    - ScheduledReporter.getScheduledFuture (metrics 4.2.x 5-arg dispatch site)
+        //    - JerseyRequestTimeoutHandler.setSuspendTimeout (Jersey actual schedule site)
+        //    - ChunkedOutput.flushQueue & ChunkedOutput.setContext
+        //    - AsyncHealthCheckDecorator.run
+        try {
+            assertSecondaryLatchMethod(entries, loader,
+                    "com/codahale/metrics/ScheduledReporter",
+                    "getScheduledFuture",
+                    "(JJLjava/util/concurrent/TimeUnit;Ljava/lang/Runnable;Ljava/util/concurrent/ScheduledExecutorService;)V",
+                    new Class<?>[]{long.class, long.class, TimeUnit.class, Runnable.class, ScheduledExecutorService.class},
+                    new Object[]{1L, 1L, TimeUnit.SECONDS, null, null},
+                    "java/util/concurrent/ScheduledExecutorService", "scheduleWithFixedDelay");
+
+            assertSecondaryLatchMethod(entries, loader,
+                    "org/glassfish/jersey/server/internal/JerseyRequestTimeoutHandler",
+                    "setSuspendTimeout",
+                    "(JLjava/util/concurrent/TimeUnit;)V",
+                    new Class<?>[]{long.class, TimeUnit.class},
+                    new Object[]{5L, TimeUnit.SECONDS},
+                    "java/util/concurrent/ScheduledExecutorService", "schedule");
+
+            assertSecondaryLatchMethod(entries, loader,
+                    "org/glassfish/jersey/server/ChunkedOutput",
+                    "flushQueue",
+                    "()V",
+                    new Class<?>[0],
+                    new Object[0],
+                    "java/util/concurrent/BlockingDeque", "add");
+
+            assertSecondaryLatchMethod(entries, loader,
+                    "org/glassfish/jersey/server/ChunkedOutput",
+                    "setContext",
+                    "(Ljava/lang/Object;)V",
+                    new Class<?>[]{Object.class},
+                    new Object[]{null},
+                    "java/util/concurrent/BlockingDeque", "add");
+
+            // AsyncHealthCheckDecorator.run(): reset latch after <init>, then invoke run().
+            ServerEntries.setHookStatusForTests(false, false, false);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            byte[] ahcRaw = buildLatchTargetClass("com/codahale/metrics/health/AsyncHealthCheckDecorator",
+                    "run", "()V", "java/util/concurrent/ScheduledExecutorService", "scheduleAtFixedRate");
+            byte[] ahcTransformed = entries.transform(loader,
+                    "com/codahale/metrics/health/AsyncHealthCheckDecorator", null, null, ahcRaw);
+            assertNotNull("LATCH_ON_CALL must instrument AsyncHealthCheckDecorator.run", ahcTransformed);
+            Class<?> ahcCls = defineIsolatedClass(loader,
+                    "com.codahale.metrics.health.AsyncHealthCheckDecorator", ahcTransformed);
+            Object ahc = ahcCls.getDeclaredConstructor().newInstance();
+            assertTrue("AsyncHealthCheckDecorator.<init> MUST latch",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            ahcCls.getDeclaredMethod("run").invoke(ahc);
+            assertTrue("AsyncHealthCheckDecorator.run() MUST latch independently of <init>",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+        } finally {
+            ServerEntries.setHookStatusForTests(false, false, false);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+        }
+    }
+
+    /**
+     * Verifies fail-closed protection for Logback AsyncAppenderBase when app-included
+     * classes extend or implement Logback appenders, encoders, layouts, converters,
+     * filters, or rolling policies (which AsyncAppenderBase$Worker invokes off the
+     * request thread, after END).
+     */
+    @Test
+    public void testLogbackAsyncAppenderFailsClosedOnAppIncludedExtensions() {
+        ClassLoader loader = HonestProtocolAndAsyncTest.class.getClassLoader();
+        Set<String> appClasses = new HashSet<>(Arrays.asList(
+                "com/acme/CustomAppender",
+                "com/acme/CustomAppenderInterface",
+                "com/acme/CustomEncoder",
+                "com/acme/CustomLayout",
+                "com/acme/PiiMaskingConverter",
+                "com/acme/CustomFilter",
+                "com/acme/CustomTurboFilter",
+                "com/acme/CustomColorConverter",
+                "com/acme/BaseLayout",
+                "com/acme/AuditLayout",
+                "com/acme/SubPreloadedConverter",
+                "com/acme/OrderResource"));
+        ServerEntries entries = new ServerEntries(true, appClasses, null);
+        Thread dummyThread = new Thread(() -> { });
+        String[] callerOut = new String[1];
+
+        try {
+            // 1. Framework-only Logback extensions (Dropwizard / Spring Boot / Logback core)
+            //    with AsyncAppenderBase stay clean (asyncExecutors=true).
+            ServerEntries.setHookStatusForTests(false, false, false);
+            entries.transform(loader, "ch/qos/logback/core/AsyncAppenderBase", null, null,
+                    buildSimpleClass("ch/qos/logback/core/AsyncAppenderBase", "java/lang/Object"));
+            entries.transform(loader, "io/dropwizard/logging/layout/DropwizardLayout", null, null,
+                    buildSimpleClass("io/dropwizard/logging/layout/DropwizardLayout",
+                            "ch/qos/logback/classic/PatternLayout"));
+            entries.transform(loader, "org/springframework/boot/logging/logback/ColorConverter", null, null,
+                    buildSimpleClass("org/springframework/boot/logging/logback/ColorConverter",
+                            "ch/qos/logback/core/pattern/color/ForegroundCompositeConverterBase"));
+            entries.transform(loader, "com/acme/OrderResource", null, null,
+                    buildSimpleClass("com/acme/OrderResource", "java/lang/Object"));
+            assertFalse("framework-only Logback extensions must not latch asyncExecutors=false",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+            assertTrue("AsyncAppenderBase thread start stays allowlisted without app Logback extensions",
+                    SinkAllowlist.isAllowlistedThreadStart(dummyThread, "ch.qos.logback.core.AsyncAppenderBase", callerOut));
+
+            // 2. Order A (AsyncAppenderBase loaded first, then app extension):
+            //    every app-included Logback extension category MUST fail closed.
+            String[][] directExtensions = {
+                    {"com/acme/CustomAppender", "ch/qos/logback/core/AppenderBase", null},
+                    {"com/acme/CustomAppenderInterface", "java/lang/Object", "ch/qos/logback/core/Appender"},
+                    {"com/acme/CustomEncoder", "ch/qos/logback/core/encoder/EncoderBase", null},
+                    {"com/acme/CustomLayout", "ch/qos/logback/core/LayoutBase", null},
+                    {"com/acme/PiiMaskingConverter", "ch/qos/logback/classic/pattern/ClassicConverter", null},
+                    {"com/acme/CustomFilter", "ch/qos/logback/core/filter/Filter", null},
+                    {"com/acme/CustomTurboFilter", "ch/qos/logback/classic/turbo/TurboFilter", null},
+            };
+            for (String[] row : directExtensions) {
+                ServerEntries.setHookStatusForTests(false, false, false);
+                entries.transform(loader, "ch/qos/logback/core/AsyncAppenderBase", null, null,
+                        buildSimpleClass("ch/qos/logback/core/AsyncAppenderBase", "java/lang/Object"));
+                entries.transform(loader, row[0], null, null,
+                        row[2] == null
+                                ? buildSimpleClass(row[0], row[1])
+                                : buildSimpleClass(row[0], row[1], row[2]));
+                assertTrue("app Logback extension " + row[0] + " with AsyncAppenderBase MUST latch asyncExecutors=false",
+                        ServerEntries.hasUnhookedAsyncDispatcher());
+                assertFalse("SinkAllowlist MUST fail closed for AsyncAppenderBase once " + row[0] + " loaded",
+                        SinkAllowlist.isAllowlistedThreadStart(dummyThread, "ch.qos.logback.core.AsyncAppenderBase", callerOut));
+            }
+
+            // 3. Order B (app extension loaded first, synchronous-only stays clean;
+            //    then AsyncAppenderBase load OR runtime worker.start() latches).
+            ServerEntries.setHookStatusForTests(false, false, false);
+            entries.transform(loader, "com/acme/PiiMaskingConverter", null, null,
+                    buildSimpleClass("com/acme/PiiMaskingConverter", "ch/qos/logback/classic/pattern/ClassicConverter"));
+            assertFalse("sync-only app with custom Logback converter (no AsyncAppenderBase) must stay clean",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+            entries.transform(loader, "ch/qos/logback/core/AsyncAppenderBase", null, null,
+                    buildSimpleClass("ch/qos/logback/core/AsyncAppenderBase", "java/lang/Object"));
+            assertTrue("AsyncAppenderBase loaded after app Logback converter MUST latch asyncExecutors=false",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+
+            // 3b. Runtime fallback via SinkAllowlist if AsyncAppenderBase loaded before ServerEntries.
+            ServerEntries.setHookStatusForTests(false, false, false);
+            entries.transform(loader, "com/acme/PiiMaskingConverter", null, null,
+                    buildSimpleClass("com/acme/PiiMaskingConverter", "ch/qos/logback/classic/pattern/ClassicConverter"));
+            assertFalse("AsyncAppenderBase thread start MUST fail closed when app converter already loaded",
+                    SinkAllowlist.isAllowlistedThreadStart(dummyThread, "ch.qos.logback.core.AsyncAppenderBase", callerOut));
+            assertTrue("SinkAllowlist check MUST also latch unhooked async dispatcher",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+
+            // 4. Transitive hierarchy through framework superclass (2 hops) and app base class.
+            ServerEntries.setHookStatusForTests(false, false, false);
+            entries.transform(loader, "ch/qos/logback/core/AsyncAppenderBase", null, null,
+                    buildSimpleClass("ch/qos/logback/core/AsyncAppenderBase", "java/lang/Object"));
+            entries.transform(loader, "org/springframework/boot/logging/logback/ColorConverter", null, null,
+                    buildSimpleClass("org/springframework/boot/logging/logback/ColorConverter",
+                            "ch/qos/logback/core/pattern/color/ForegroundCompositeConverterBase"));
+            assertFalse("framework ColorConverter alone stays clean",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+            entries.transform(loader, "com/acme/CustomColorConverter", null, null,
+                    buildSimpleClass("com/acme/CustomColorConverter",
+                            "org/springframework/boot/logging/logback/ColorConverter"));
+            assertTrue("app subclass of framework ColorConverter MUST latch asyncExecutors=false",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+
+            // 5. Transitive hierarchy when intermediate superclass loaded BEFORE ServerEntries
+            //    (resolved read-only via ClassLoader.getResourceAsStream).
+            ServerEntries.setHookStatusForTests(false, false, false);
+            final byte[] preloadedBaseBytes = buildSimpleClass("org/thirdparty/PreloadedConverter",
+                    "ch/qos/logback/core/pattern/DynamicConverter");
+            ClassLoader resourceLoader = new ClassLoader(loader) {
+                @Override
+                public InputStream getResourceAsStream(String name) {
+                    if ("org/thirdparty/PreloadedConverter.class".equals(name)) {
+                        return new java.io.ByteArrayInputStream(preloadedBaseBytes);
+                    }
+                    return super.getResourceAsStream(name);
+                }
+            };
+            entries.transform(resourceLoader, "ch/qos/logback/core/AsyncAppenderBase", null, null,
+                    buildSimpleClass("ch/qos/logback/core/AsyncAppenderBase", "java/lang/Object"));
+            entries.transform(resourceLoader, "com/acme/SubPreloadedConverter", null, null,
+                    buildSimpleClass("com/acme/SubPreloadedConverter", "org/thirdparty/PreloadedConverter"));
+            assertTrue("app subclass of pre-loaded Logback converter MUST latch via resource walk",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+        } finally {
+            ServerEntries.setHookStatusForTests(false, false, false);
+        }
+    }
+
+    private static void assertSecondaryLatchMethod(ServerEntries entries, ClassLoader loader,
+            String internalName, String methodName, String methodDesc,
+            Class<?>[] paramTypes, Object[] args,
+            String refOwner, String refMethod) throws Exception {
+        ServerEntries.setHookStatusForTests(false, false, false);
+        KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+        byte[] raw = buildLatchTargetClass(internalName, methodName, methodDesc, refOwner, refMethod);
+        byte[] transformed = entries.transform(loader, internalName, null, null, raw);
+        assertNotNull("LATCH_ON_CALL must instrument " + internalName + "." + methodName, transformed);
+        assertFalse(internalName + " must not latch on class load", ServerEntries.hasUnhookedAsyncDispatcher());
+        assertFalse(internalName + " must not fail async hook", ServerEntries.hadAsyncHookFailure());
+
+        Class<?> cls = defineIsolatedClass(loader, internalName.replace('/', '.'), transformed);
+        Object instance = cls.getDeclaredConstructor().newInstance();
+        assertFalse(internalName + " constructor must not latch before " + methodName,
+                KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+        cls.getDeclaredMethod(methodName, paramTypes).invoke(instance, args);
+        assertTrue(internalName + "." + methodName + " MUST latch asyncExecutors=false when invoked directly",
+                KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+    }
+
+    private static byte[] buildSimpleClass(String internalName, String superName, String... interfaces) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, internalName, null, superName,
+                interfaces == null || interfaces.length == 0 ? null : interfaces);
+        MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        ctor.visitCode();
+        ctor.visitVarInsn(Opcodes.ALOAD, 0);
+        ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, superName, "<init>", "()V", false);
+        ctor.visitInsn(Opcodes.RETURN);
+        ctor.visitMaxs(1, 1);
+        ctor.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
     }
 
     private static byte[] buildMethodRefClass(String internalName, String superName,
@@ -7322,12 +7562,26 @@ public class HonestProtocolAndAsyncTest {
         syncMv.visitMaxs(1, 1);
         syncMv.visitEnd();
 
+        MethodVisitor syncFilterMv = cw.visitMethod(Opcodes.ACC_PUBLIC, "runHealthChecks",
+                "(Ljava/lang/Object;)V", null, null);
+        syncFilterMv.visitCode();
+        syncFilterMv.visitInsn(Opcodes.RETURN);
+        syncFilterMv.visitMaxs(1, 2);
+        syncFilterMv.visitEnd();
+
         MethodVisitor asyncMv = cw.visitMethod(Opcodes.ACC_PUBLIC, "runHealthChecks",
                 "(Ljava/util/concurrent/ExecutorService;)V", null, null);
         asyncMv.visitCode();
         asyncMv.visitInsn(Opcodes.RETURN);
         asyncMv.visitMaxs(1, 2);
         asyncMv.visitEnd();
+
+        MethodVisitor asyncTwoArgMv = cw.visitMethod(Opcodes.ACC_PUBLIC, "runHealthChecks",
+                "(Ljava/util/concurrent/ExecutorService;Ljava/lang/Object;)V", null, null);
+        asyncTwoArgMv.visitCode();
+        asyncTwoArgMv.visitInsn(Opcodes.RETURN);
+        asyncTwoArgMv.visitMaxs(1, 3);
+        asyncTwoArgMv.visitEnd();
 
         cw.visitEnd();
         return cw.toByteArray();
