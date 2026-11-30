@@ -188,16 +188,20 @@ final class ServerEntries implements ClassFileTransformer {
         //   only when an async response invokes suspend() or setSuspendTimeout().
         addLatchOnCall("org/glassfish/jersey/server/internal/JerseyRequestTimeoutHandler",
                 "jersey-async-timeout", "suspend", "setSuspendTimeout");
-        // - logback-classic ConfigurationAction (1.2.x) and
-        //   ConfigurationModelHandlerFull (1.3.x-1.5.x): loaded whenever an app
-        //   configures Logback via XML (logback.xml / logback-spring.xml), even
-        //   without scan="true". Both unconditionally enter processScanAttrib /
-        //   detachedPostProcess and return early unless scan is enabled, so hook
-        //   their dispatch call sites (ScheduledExecutorService.scheduleAtFixedRate,
-        //   etc.) instead of method entry: XML configs without scan stay clean,
-        //   while scan="true" latches asyncExecutors=false the moment the reload
-        //   task is actually scheduled.
+        // - logback-classic ConfigurationAction (1.2.x), ConfigurationModelHandler
+        //   (schedules the scan itself in 1.3.0-1.3.8 and 1.4.0-1.4.8) and
+        //   ConfigurationModelHandlerFull (1.3.10+, 1.4.10+, 1.5.x): loaded whenever
+        //   an app configures Logback via XML (logback.xml / logback-spring.xml),
+        //   even without scan="true". The scan-scheduling method returns early
+        //   unless scan is enabled (its name differs across versions: e.g.
+        //   processScanAttrib, detachedPostProcess, scheduleReconfigureOnChangeTask
+        //   in 1.5.28+), so hook their dispatch call sites
+        //   (ScheduledExecutorService.scheduleAtFixedRate, etc.) instead of method
+        //   entry: XML configs without scan stay clean, while scan="true" latches
+        //   asyncExecutors=false the moment the reload task is actually scheduled.
         addLatchOnDispatchCall("ch/qos/logback/classic/joran/action/ConfigurationAction",
+                "logback-scan-reload");
+        addLatchOnDispatchCall("ch/qos/logback/classic/model/processor/ConfigurationModelHandler",
                 "logback-scan-reload");
         addLatchOnDispatchCall("ch/qos/logback/classic/model/processor/ConfigurationModelHandlerFull",
                 "logback-scan-reload");
@@ -644,15 +648,58 @@ final class ServerEntries implements ClassFileTransformer {
     private static final String LOGBACK_PACKAGE = "ch/qos/logback/";
 
     private static volatile boolean seenLogbackAsyncAppender;
+    // An XML (Joran) config can wire AsyncAppender to encoders that render the
+    // event's raw argument objects, key/value pairs and markers on the worker
+    // thread: logstash-logback-encoder's StructuredArguments and Markers
+    // (Jackson calls app getters), Logback's own JsonEncoder (app toString()).
+    // That is app code on an untracked thread, and no class of the app's need
+    // extend a Logback type for it. Until AsyncAppenderBase.put is a tracked
+    // hand-off that END drains, XML config + AsyncAppender holds
+    // asyncExecutors=false, as it did while every XML config held.
+    private static final Set<String> LOGBACK_XML_CONFIG_CLASSES = Collections.unmodifiableSet(new HashSet<>(
+            Arrays.asList(
+                    "ch/qos/logback/classic/joran/action/ConfigurationAction",
+                    "ch/qos/logback/classic/model/processor/ConfigurationModelHandler",
+                    "ch/qos/logback/classic/model/processor/ConfigurationModelHandlerFull")));
+    private static volatile boolean seenLogbackXmlConfig;
     // Non-Logback classes (framework or app) seen to extend a Logback type, so an
     // app subclass of one (e.g. of Spring Boot's ColorConverter) is found
     // without re-reading its supertypes.
     private static final Set<String> KNOWN_LOGBACK_EXTENSION_TYPES = ConcurrentHashMap.newKeySet();
     // Bounded negative cache of resolved non-Logback supertypes so large apps do
-    // not re-read the same .class resources on every app class load.
+    // not re-read the same .class resources on every app class load. Kept per
+    // class loader: one name can be a plain class in one loader and a Logback
+    // extension in another (two webapps, a DevTools restart loader), and a
+    // verdict read through one loader is no verdict for another.
     private static final int MAX_KNOWN_NON_LOGBACK_TYPES = 32_768;
-    private static final Set<String> KNOWN_NON_LOGBACK_TYPES = ConcurrentHashMap.newKeySet();
+    private static final Map<ClassLoader, Set<String>> KNOWN_NON_LOGBACK_TYPES =
+            Collections.synchronizedMap(new WeakHashMap<ClassLoader, Set<String>>());
+    private static final java.util.concurrent.atomic.AtomicInteger KNOWN_NON_LOGBACK_TYPE_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger();
     private static final Set<String> SEEN_APP_LOGBACK_EXTENSIONS = ConcurrentHashMap.newKeySet();
+
+    // The loader's negative cache, or null. No cache for the bootstrap loader
+    // (null): its walk reads system resources, which name no loader.
+    private static Set<String> knownNonLogbackTypes(ClassLoader loader, boolean create) {
+        if (loader == null) {
+            return null;
+        }
+        synchronized (KNOWN_NON_LOGBACK_TYPES) {
+            Set<String> set = KNOWN_NON_LOGBACK_TYPES.get(loader);
+            if (set == null && create) {
+                set = ConcurrentHashMap.newKeySet();
+                KNOWN_NON_LOGBACK_TYPES.put(loader, set);
+            }
+            return set;
+        }
+    }
+
+    private static void noteLogbackXmlConfig(String className) {
+        seenLogbackXmlConfig = true;
+        if (seenLogbackAsyncAppender) {
+            recordUnhookedAsyncDispatcher("logback-async-xml-config", className);
+        }
+    }
 
     private static boolean isLogbackExtensionType(String internalName) {
         return internalName != null
@@ -1132,9 +1179,11 @@ final class ServerEntries implements ClassFileTransformer {
         SEEN_UNHOOKED_CONSUMERS.clear();
         SEEN_UNHOOKED_ASYNC_DISPATCHERS.clear();
         seenLogbackAsyncAppender = false;
+        seenLogbackXmlConfig = false;
         SEEN_APP_LOGBACK_EXTENSIONS.clear();
         KNOWN_LOGBACK_EXTENSION_TYPES.clear();
         KNOWN_NON_LOGBACK_TYPES.clear();
+        KNOWN_NON_LOGBACK_TYPE_COUNT.set(0);
     }
 
     /**
@@ -1146,6 +1195,10 @@ final class ServerEntries implements ClassFileTransformer {
      */
     static boolean noteLogbackAsyncAppenderAndCheckSafe() {
         seenLogbackAsyncAppender = true;
+        if (seenLogbackXmlConfig) {
+            recordUnhookedAsyncDispatcher("logback-async-xml-config", LOGBACK_ASYNC_APPENDER_BASE);
+            return false;
+        }
         if (SEEN_APP_LOGBACK_EXTENSIONS.isEmpty()) {
             return true;
         }
@@ -1182,7 +1235,10 @@ final class ServerEntries implements ClassFileTransformer {
             }
             if (!className.startsWith(LOGBACK_PACKAGE)) {
                 KNOWN_LOGBACK_EXTENSION_TYPES.add(className);
-                KNOWN_NON_LOGBACK_TYPES.remove(className);
+                Set<String> negative = knownNonLogbackTypes(loader, false);
+                if (negative != null) {
+                    negative.remove(className);
+                }
             }
             if (appIncluded) {
                 SEEN_APP_LOGBACK_EXTENSIONS.add(className);
@@ -1231,6 +1287,7 @@ final class ServerEntries implements ClassFileTransformer {
         }
         int steps = 0;
         boolean complete = true;
+        Set<String> negative = knownNonLogbackTypes(loader, false);
         while (!queue.isEmpty() && steps < 64) {
             String current = queue.pollFirst();
             if (current == null || !visited.add(current) || isSdkOrJdkInternalClass(current)) {
@@ -1239,7 +1296,7 @@ final class ServerEntries implements ClassFileTransformer {
             if (isLogbackExtensionType(current)) {
                 return true;
             }
-            if (KNOWN_NON_LOGBACK_TYPES.contains(current)) {
+            if (negative != null && negative.contains(current)) {
                 continue;
             }
             steps++;
@@ -1273,12 +1330,17 @@ final class ServerEntries implements ClassFileTransformer {
             }
         }
         if (complete && queue.isEmpty() && !resolvedNonLogback.isEmpty()
-                && KNOWN_NON_LOGBACK_TYPES.size() < MAX_KNOWN_NON_LOGBACK_TYPES) {
-            for (String nonLogback : resolvedNonLogback) {
-                if (KNOWN_NON_LOGBACK_TYPES.size() >= MAX_KNOWN_NON_LOGBACK_TYPES) {
-                    break;
+                && KNOWN_NON_LOGBACK_TYPE_COUNT.get() < MAX_KNOWN_NON_LOGBACK_TYPES) {
+            Set<String> target = knownNonLogbackTypes(loader, true);
+            if (target != null) {
+                for (String nonLogback : resolvedNonLogback) {
+                    if (KNOWN_NON_LOGBACK_TYPE_COUNT.get() >= MAX_KNOWN_NON_LOGBACK_TYPES) {
+                        break;
+                    }
+                    if (target.add(nonLogback)) {
+                        KNOWN_NON_LOGBACK_TYPE_COUNT.incrementAndGet();
+                    }
                 }
-                KNOWN_NON_LOGBACK_TYPES.add(nonLogback);
             }
         }
         return false;
@@ -1347,6 +1409,9 @@ final class ServerEntries implements ClassFileTransformer {
         }
         if (XNIO_WORKER.equals(className)) {
             return hookXnioWorker(loader, className, protectionDomain, classfileBuffer);
+        }
+        if (className != null && LOGBACK_XML_CONFIG_CLASSES.contains(className)) {
+            noteLogbackXmlConfig(className);
         }
         LatchEntry latchEntry = LATCH_ON_CALL.get(className);
         if (latchEntry != null) {
