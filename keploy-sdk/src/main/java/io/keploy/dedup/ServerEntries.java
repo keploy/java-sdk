@@ -188,10 +188,27 @@ final class ServerEntries implements ClassFileTransformer {
         //   only when an async response invokes suspend() or setSuspendTimeout().
         addLatchOnCall("org/glassfish/jersey/server/internal/JerseyRequestTimeoutHandler",
                 "jersey-async-timeout", "suspend", "setSuspendTimeout");
+        // - logback-classic ConfigurationAction (1.2.x) and
+        //   ConfigurationModelHandlerFull (1.3.x-1.5.x): loaded whenever an app
+        //   configures Logback via XML (logback.xml / logback-spring.xml), even
+        //   without scan="true". Both unconditionally enter processScanAttrib /
+        //   detachedPostProcess and return early unless scan is enabled, so hook
+        //   their dispatch call sites (ScheduledExecutorService.scheduleAtFixedRate,
+        //   etc.) instead of method entry: XML configs without scan stay clean,
+        //   while scan="true" latches asyncExecutors=false the moment the reload
+        //   task is actually scheduled.
+        addLatchOnDispatchCall("ch/qos/logback/classic/joran/action/ConfigurationAction",
+                "logback-scan-reload");
+        addLatchOnDispatchCall("ch/qos/logback/classic/model/processor/ConfigurationModelHandlerFull",
+                "logback-scan-reload");
     }
 
     private static void addLatchOnCall(String className, String label, String... methods) {
-        LATCH_ON_CALL.put(className, new LatchEntry(label, new HashSet<>(Arrays.asList(methods))));
+        LATCH_ON_CALL.put(className, new LatchEntry(label, new HashSet<>(Arrays.asList(methods)), false));
+    }
+
+    private static void addLatchOnDispatchCall(String className, String label) {
+        LATCH_ON_CALL.put(className, new LatchEntry(label, Collections.<String>emptySet(), true));
     }
 
     // Server-owned executor/scheduler sinks whose internal queues bypass JDK
@@ -598,9 +615,10 @@ final class ServerEntries implements ClassFileTransformer {
                     // Logback (logback-core, AsyncAppenderBase.java): Dropwizard's default
                     // async logging wrapper; Worker.run() drains BlockingQueue<E> of logging
                     // events into AppenderAttachableImpl.appendLoopOnAppenders only. Safe to
-                    // allowlist ONLY when no app-included class extends a Logback appender,
-                    // encoder, layout, converter, filter, or rolling policy — otherwise
-                    // inspectLogbackAsyncExtension fails closed on asyncExecutors=false.
+                    // allowlist ONLY when no app-included class extends or implements any
+                    // ch/qos/logback/ type (appender, encoder, layout, converter, filter,
+                    // discriminator, ...) — otherwise inspectLogbackAsyncExtension fails
+                    // closed on asyncExecutors=false.
                     "ch/qos/logback/core/AsyncAppenderBase",
                     "ch/qos/logback/core/AsyncAppenderBase$Worker")));
 
@@ -612,74 +630,33 @@ final class ServerEntries implements ClassFileTransformer {
     private static final String LOGBACK_ASYNC_APPENDER_WORKER = "ch/qos/logback/core/AsyncAppenderBase$Worker";
     private static final String LOGBACK_CLASSIC_ASYNC_APPENDER = "ch/qos/logback/classic/AsyncAppender";
 
-    // Logback extension types that AsyncAppenderBase$Worker can invoke off the
-    // request thread via AppenderAttachableImpl.appendLoopOnAppenders(). When an
-    // app-included class extends or implements any of these (directly or
-    // transitively) in a JVM that loads or starts AsyncAppenderBase, its lines
-    // can execute after END or bleed across concurrent request windows; fail
-    // closed (asyncExecutors=false) instead of tracking put() so coverage never
+    // Logback plugin types reach AsyncAppenderBase$Worker through
+    // AppenderAttachableImpl.appendLoopOnAppenders(): appenders, encoders,
+    // layouts, converters, filters, evaluators, discriminators (SiftingAppender),
+    // throwable renderers, status listeners, rolling/triggering policies, and any
+    // SPI a future Logback adds. An enumerated list of them fails open on the one
+    // it leaves out, so an app-included class is a Logback extension when ANY of
+    // its supertypes, directly or transitively, is a ch/qos/logback/ type. When
+    // one coexists with AsyncAppenderBase in the JVM, its lines can run after END
+    // or bleed across concurrent request windows: fail closed
+    // (asyncExecutors=false) instead of tracking put() so coverage never
     // under-reports or cross-contaminates.
-    private static final Set<String> LOGBACK_EXTENSION_ROOT_TYPES = Collections.unmodifiableSet(new HashSet<>(
-            Arrays.asList(
-                    "ch/qos/logback/core/Appender",
-                    "ch/qos/logback/core/AppenderBase",
-                    "ch/qos/logback/core/UnsynchronizedAppenderBase",
-                    "ch/qos/logback/core/OutputStreamAppender",
-                    "ch/qos/logback/core/FileAppender",
-                    "ch/qos/logback/core/rolling/RollingFileAppender",
-                    "ch/qos/logback/core/ConsoleAppender",
-                    "ch/qos/logback/core/AsyncAppenderBase",
-                    "ch/qos/logback/classic/AsyncAppender",
-                    "ch/qos/logback/core/encoder/Encoder",
-                    "ch/qos/logback/core/encoder/EncoderBase",
-                    "ch/qos/logback/core/encoder/LayoutWrappingEncoder",
-                    "ch/qos/logback/core/pattern/PatternLayoutEncoderBase",
-                    "ch/qos/logback/classic/encoder/PatternLayoutEncoder",
-                    "ch/qos/logback/core/Layout",
-                    "ch/qos/logback/core/LayoutBase",
-                    "ch/qos/logback/core/pattern/PatternLayoutBase",
-                    "ch/qos/logback/classic/PatternLayout",
-                    "ch/qos/logback/core/pattern/Converter",
-                    "ch/qos/logback/core/pattern/FormattingConverter",
-                    "ch/qos/logback/core/pattern/DynamicConverter",
-                    "ch/qos/logback/core/pattern/CompositeConverter",
-                    "ch/qos/logback/core/pattern/IdentityCompositeConverter",
-                    "ch/qos/logback/core/pattern/ReplacingCompositeConverter",
-                    "ch/qos/logback/core/pattern/color/ForegroundCompositeConverterBase",
-                    "ch/qos/logback/classic/pattern/ClassicConverter",
-                    "ch/qos/logback/classic/pattern/NamedConverter",
-                    "ch/qos/logback/classic/pattern/Abbreviator",
-                    "ch/qos/logback/classic/pattern/MessageConverter",
-                    "ch/qos/logback/classic/pattern/ThrowableHandlingConverter",
-                    "ch/qos/logback/classic/pattern/ThrowableProxyConverter",
-                    "ch/qos/logback/classic/pattern/ExtendedThrowableProxyConverter",
-                    "ch/qos/logback/classic/pattern/RootCauseFirstThrowableProxyConverter",
-                    "ch/qos/logback/classic/pattern/MDCConverter",
-                    "ch/qos/logback/classic/pattern/LoggerConverter",
-                    "ch/qos/logback/classic/pattern/ClassOfCallerConverter",
-                    "ch/qos/logback/classic/pattern/MethodOfCallerConverter",
-                    "ch/qos/logback/classic/pattern/LineOfCallerConverter",
-                    "ch/qos/logback/core/filter/Filter",
-                    "ch/qos/logback/core/filter/AbstractMatcherFilter",
-                    "ch/qos/logback/core/filter/EvaluatorFilter",
-                    "ch/qos/logback/classic/filter/LevelFilter",
-                    "ch/qos/logback/classic/filter/ThresholdFilter",
-                    "ch/qos/logback/classic/turbo/TurboFilter",
-                    "ch/qos/logback/core/boolex/EventEvaluator",
-                    "ch/qos/logback/core/boolex/EventEvaluatorBase",
-                    "ch/qos/logback/core/rolling/TriggeringPolicy",
-                    "ch/qos/logback/core/rolling/TriggeringPolicyBase",
-                    "ch/qos/logback/core/rolling/RollingPolicy",
-                    "ch/qos/logback/core/rolling/RollingPolicyBase")));
+    private static final String LOGBACK_PACKAGE = "ch/qos/logback/";
 
     private static volatile boolean seenLogbackAsyncAppender;
-    private static final Set<String> KNOWN_LOGBACK_EXTENSION_TYPES = newKnownLogbackExtensionSet();
+    // Non-Logback classes (framework or app) seen to extend a Logback type, so an
+    // app subclass of one (e.g. of Spring Boot's ColorConverter) is found
+    // without re-reading its supertypes.
+    private static final Set<String> KNOWN_LOGBACK_EXTENSION_TYPES = ConcurrentHashMap.newKeySet();
+    // Bounded negative cache of resolved non-Logback supertypes so large apps do
+    // not re-read the same .class resources on every app class load.
+    private static final int MAX_KNOWN_NON_LOGBACK_TYPES = 32_768;
+    private static final Set<String> KNOWN_NON_LOGBACK_TYPES = ConcurrentHashMap.newKeySet();
     private static final Set<String> SEEN_APP_LOGBACK_EXTENSIONS = ConcurrentHashMap.newKeySet();
 
-    private static Set<String> newKnownLogbackExtensionSet() {
-        Set<String> set = ConcurrentHashMap.newKeySet();
-        set.addAll(LOGBACK_EXTENSION_ROOT_TYPES);
-        return set;
+    private static boolean isLogbackExtensionType(String internalName) {
+        return internalName != null
+                && (internalName.startsWith(LOGBACK_PACKAGE) || KNOWN_LOGBACK_EXTENSION_TYPES.contains(internalName));
     }
 
     // JDK classes whose subclasses dispatch work through inherited JDK code (scanned like Thread).
@@ -1157,7 +1134,7 @@ final class ServerEntries implements ClassFileTransformer {
         seenLogbackAsyncAppender = false;
         SEEN_APP_LOGBACK_EXTENSIONS.clear();
         KNOWN_LOGBACK_EXTENSION_TYPES.clear();
-        KNOWN_LOGBACK_EXTENSION_TYPES.addAll(LOGBACK_EXTENSION_ROOT_TYPES);
+        KNOWN_NON_LOGBACK_TYPES.clear();
     }
 
     /**
@@ -1203,7 +1180,10 @@ final class ServerEntries implements ClassFileTransformer {
             if (!isLogbackExt) {
                 return;
             }
-            KNOWN_LOGBACK_EXTENSION_TYPES.add(className);
+            if (!className.startsWith(LOGBACK_PACKAGE)) {
+                KNOWN_LOGBACK_EXTENSION_TYPES.add(className);
+                KNOWN_NON_LOGBACK_TYPES.remove(className);
+            }
             if (appIncluded) {
                 SEEN_APP_LOGBACK_EXTENSIONS.add(className);
                 if (seenLogbackAsyncAppender) {
@@ -1216,12 +1196,12 @@ final class ServerEntries implements ClassFileTransformer {
     }
 
     private static boolean isKnownLogbackExtension(String superName, String[] interfaces) {
-        if (superName != null && KNOWN_LOGBACK_EXTENSION_TYPES.contains(superName)) {
+        if (isLogbackExtensionType(superName)) {
             return true;
         }
         if (interfaces != null) {
             for (String iface : interfaces) {
-                if (iface != null && KNOWN_LOGBACK_EXTENSION_TYPES.contains(iface)) {
+                if (isLogbackExtensionType(iface)) {
                     return true;
                 }
             }
@@ -1231,33 +1211,41 @@ final class ServerEntries implements ClassFileTransformer {
 
     // Walks superclass/interface .class resources (read-only, zero class loading)
     // for app-included classes in case an intermediate framework/app base class
-    // was loaded before ServerEntries was registered.
+    // was loaded before ServerEntries was registered. Superclasses are explored
+    // before interfaces so a wide interface list cannot crowd out a deep class
+    // hierarchy, and fully resolved non-Logback supertypes are negatively cached.
     private static boolean inheritsLogbackExtensionViaResources(ClassLoader loader, String superName,
             String[] interfaces) {
         Deque<String> queue = new ArrayDeque<>();
         Set<String> visited = new HashSet<>();
+        List<String> resolvedNonLogback = new ArrayList<>();
         if (superName != null && !"java/lang/Object".equals(superName)) {
-            queue.add(superName);
+            queue.addFirst(superName);
         }
         if (interfaces != null) {
             for (String iface : interfaces) {
                 if (iface != null) {
-                    queue.add(iface);
+                    queue.addLast(iface);
                 }
             }
         }
         int steps = 0;
-        while (!queue.isEmpty() && steps < 16) {
-            String current = queue.poll();
+        boolean complete = true;
+        while (!queue.isEmpty() && steps < 64) {
+            String current = queue.pollFirst();
             if (current == null || !visited.add(current) || isSdkOrJdkInternalClass(current)) {
                 continue;
             }
-            if (KNOWN_LOGBACK_EXTENSION_TYPES.contains(current)) {
+            if (isLogbackExtensionType(current)) {
                 return true;
+            }
+            if (KNOWN_NON_LOGBACK_TYPES.contains(current)) {
+                continue;
             }
             steps++;
             byte[] bytes = readClassResource(loader, current);
             if (bytes == null || bytes.length < 16) {
+                complete = false;
                 continue;
             }
             try {
@@ -1268,18 +1256,29 @@ final class ServerEntries implements ClassFileTransformer {
                     KNOWN_LOGBACK_EXTENSION_TYPES.add(current);
                     return true;
                 }
+                resolvedNonLogback.add(current);
                 if (nextSuper != null && !"java/lang/Object".equals(nextSuper)) {
-                    queue.add(nextSuper);
+                    queue.addFirst(nextSuper);
                 }
                 if (nextIfaces != null) {
                     for (String iface : nextIfaces) {
                         if (iface != null) {
-                            queue.add(iface);
+                            queue.addLast(iface);
                         }
                     }
                 }
             } catch (Throwable ignored) {
+                complete = false;
                 // Ignore unreadable class bytes and keep walking remaining parents.
+            }
+        }
+        if (complete && queue.isEmpty() && !resolvedNonLogback.isEmpty()
+                && KNOWN_NON_LOGBACK_TYPES.size() < MAX_KNOWN_NON_LOGBACK_TYPES) {
+            for (String nonLogback : resolvedNonLogback) {
+                if (KNOWN_NON_LOGBACK_TYPES.size() >= MAX_KNOWN_NON_LOGBACK_TYPES) {
+                    break;
+                }
+                KNOWN_NON_LOGBACK_TYPES.add(nonLogback);
             }
         }
         return false;
@@ -2631,12 +2630,14 @@ final class ServerEntries implements ClassFileTransformer {
             byte[] wrapped = wrapLatchOnCall(classfileBuffer, latchEntry);
             if (wrapped == null) {
                 // Only fail closed if this class version actually references a
-                // dispatch primitive without exposing the expected methods (e.g.
-                // Spring 5.3 ConcurrentMapCache has no async retrieve method).
+                // dispatch primitive without exposing the expected methods or call
+                // sites (e.g. Spring 5.3 ConcurrentMapCache has no async retrieve).
                 if (hasDispatchPrimitiveReference(classfileBuffer)) {
                     asyncHookFailed = true;
                     LOGGER.log(Level.WARNING, "Keploy dedup cannot hook " + name
-                            + ": none of " + latchEntry.methods + " found");
+                            + (latchEntry.dispatchCallSites
+                                    ? ": no dispatch call sites found"
+                                    : ": none of " + latchEntry.methods + " found"));
                 }
                 return null;
             }
@@ -2666,8 +2667,40 @@ final class ServerEntries implements ClassFileTransformer {
             public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
                     String[] exceptions) {
                 MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
-                if (mv == null || (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0
-                        || !latchEntry.matches(name, descriptor)) {
+                if (mv == null || (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
+                    return mv;
+                }
+                if (latchEntry.dispatchCallSites) {
+                    return new MethodVisitor(Opcodes.ASM9, mv) {
+                        private boolean methodHooked;
+
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String mname, String desc,
+                                boolean isInterface) {
+                            if (opcode == Opcodes.INVOKESTATIC && GATE.equals(owner)
+                                    && "noteRuntimeUntrackedDispatch".equals(mname)) {
+                                alreadyHooked[0] = true;
+                                super.visitMethodInsn(opcode, owner, mname, desc, isInterface);
+                                return;
+                            }
+                            Set<String> dispatchMethods = DISPATCH_PRIMITIVE_METHODS.get(owner);
+                            if (dispatchMethods != null && dispatchMethods.contains(mname)) {
+                                found[0] = true;
+                                methodHooked = true;
+                                super.visitLdcInsn(latchEntry.label + ":" + owner.replace('/', '.') + "." + mname);
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, GATE,
+                                        "noteRuntimeUntrackedDispatch", "(Ljava/lang/String;)V", false);
+                            }
+                            super.visitMethodInsn(opcode, owner, mname, desc, isInterface);
+                        }
+
+                        @Override
+                        public void visitMaxs(int maxStack, int maxLocals) {
+                            super.visitMaxs(methodHooked ? maxStack + 1 : maxStack, maxLocals);
+                        }
+                    };
+                }
+                if (!latchEntry.matches(name, descriptor)) {
                     return mv;
                 }
                 found[0] = true;
@@ -3763,10 +3796,12 @@ final class ServerEntries implements ClassFileTransformer {
 
         final String label;
         final Set<String> methods;
+        final boolean dispatchCallSites;
 
-        private LatchEntry(String label, Set<String> methods) {
+        private LatchEntry(String label, Set<String> methods, boolean dispatchCallSites) {
             this.label = label;
             this.methods = Collections.unmodifiableSet(methods);
+            this.dispatchCallSites = dispatchCallSites;
         }
 
         boolean matches(String name, String descriptor) {

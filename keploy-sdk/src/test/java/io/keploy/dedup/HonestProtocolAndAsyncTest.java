@@ -7261,7 +7261,7 @@ public class HonestProtocolAndAsyncTest {
             assertSecondaryLatchMethod(entries, loader,
                     "com/codahale/metrics/ScheduledReporter",
                     "getScheduledFuture",
-                    "(JJLjava/util/concurrent/TimeUnit;Ljava/lang/Runnable;Ljava/util/concurrent/ScheduledExecutorService;)V",
+                    "(JJLjava/util/concurrent/TimeUnit;Ljava/lang/Runnable;Ljava/util/concurrent/ScheduledExecutorService;)Ljava/util/concurrent/ScheduledFuture;",
                     new Class<?>[]{long.class, long.class, TimeUnit.class, Runnable.class, ScheduledExecutorService.class},
                     new Object[]{1L, 1L, TimeUnit.SECONDS, null, null},
                     "java/util/concurrent/ScheduledExecutorService", "scheduleWithFixedDelay");
@@ -7334,6 +7334,12 @@ public class HonestProtocolAndAsyncTest {
                 "com/acme/BaseLayout",
                 "com/acme/AuditLayout",
                 "com/acme/SubPreloadedConverter",
+                "com/acme/TenantDiscriminator",
+                "com/acme/AuditStatusListener",
+                "com/acme/MaskingThrowableRenderer",
+                "com/acme/WideIfaceAppender",
+                "com/acme/PlainSub1",
+                "com/acme/PlainSub2",
                 "com/acme/OrderResource"));
         ServerEntries entries = new ServerEntries(true, appClasses, null);
         Thread dummyThread = new Thread(() -> { });
@@ -7368,6 +7374,12 @@ public class HonestProtocolAndAsyncTest {
                     {"com/acme/PiiMaskingConverter", "ch/qos/logback/classic/pattern/ClassicConverter", null},
                     {"com/acme/CustomFilter", "ch/qos/logback/core/filter/Filter", null},
                     {"com/acme/CustomTurboFilter", "ch/qos/logback/classic/turbo/TurboFilter", null},
+                    // Logback SPIs the Worker also runs that no enumerated list named:
+                    // SiftingAppender's discriminator, a status listener, HTMLLayout's
+                    // throwable renderer. Any ch/qos/logback/ supertype counts.
+                    {"com/acme/TenantDiscriminator", "ch/qos/logback/core/sift/AbstractDiscriminator", null},
+                    {"com/acme/AuditStatusListener", "java/lang/Object", "ch/qos/logback/core/status/StatusListener"},
+                    {"com/acme/MaskingThrowableRenderer", "java/lang/Object", "ch/qos/logback/core/html/IThrowableRenderer"},
             };
             for (String[] row : directExtensions) {
                 ServerEntries.setHookStatusForTests(false, false, false);
@@ -7439,9 +7451,168 @@ public class HonestProtocolAndAsyncTest {
                     buildSimpleClass("com/acme/SubPreloadedConverter", "org/thirdparty/PreloadedConverter"));
             assertTrue("app subclass of pre-loaded Logback converter MUST latch via resource walk",
                     ServerEntries.hasUnhookedAsyncDispatcher());
+
+            // 6. Superclass-first priority: 20 wide interfaces on an app class must not crowd
+            //    out a multi-hop superclass chain reaching ch/qos/logback/.
+            ServerEntries.setHookStatusForTests(false, false, false);
+            final String[] wideIfaces = new String[20];
+            for (int i = 0; i < wideIfaces.length; i++) {
+                wideIfaces[i] = "org/thirdparty/WideMarker" + i;
+            }
+            final byte[] midWideBytes = buildSimpleClass("org/thirdparty/MidWideAppender",
+                    "ch/qos/logback/core/AppenderBase");
+            final byte[] plainBaseBytes = buildSimpleClass("org/thirdparty/PlainBase", "java/lang/Object");
+            final AtomicInteger plainBaseReads = new AtomicInteger();
+            ClassLoader wideAndCacheLoader = new ClassLoader(loader) {
+                @Override
+                public InputStream getResourceAsStream(String name) {
+                    if ("org/thirdparty/MidWideAppender.class".equals(name)) {
+                        return new java.io.ByteArrayInputStream(midWideBytes);
+                    }
+                    if ("org/thirdparty/PlainBase.class".equals(name)) {
+                        plainBaseReads.incrementAndGet();
+                        return new java.io.ByteArrayInputStream(plainBaseBytes);
+                    }
+                    if (name != null && name.startsWith("org/thirdparty/WideMarker") && name.endsWith(".class")) {
+                        String internal = name.substring(0, name.length() - ".class".length());
+                        return new java.io.ByteArrayInputStream(buildSimpleClass(internal, "java/lang/Object"));
+                    }
+                    return super.getResourceAsStream(name);
+                }
+            };
+            entries.transform(wideAndCacheLoader, "ch/qos/logback/core/AsyncAppenderBase", null, null,
+                    buildSimpleClass("ch/qos/logback/core/AsyncAppenderBase", "java/lang/Object"));
+            entries.transform(wideAndCacheLoader, "com/acme/PlainSub1", null, null,
+                    buildSimpleClass("com/acme/PlainSub1", "org/thirdparty/PlainBase"));
+            entries.transform(wideAndCacheLoader, "com/acme/PlainSub2", null, null,
+                    buildSimpleClass("com/acme/PlainSub2", "org/thirdparty/PlainBase"));
+            assertFalse("plain non-Logback hierarchy must stay clean", ServerEntries.hasUnhookedAsyncDispatcher());
+            assertEquals("resolved non-Logback supertype should be negatively cached after first read",
+                    1, plainBaseReads.get());
+
+            entries.transform(wideAndCacheLoader, "com/acme/WideIfaceAppender", null, null,
+                    buildSimpleClass("com/acme/WideIfaceAppender", "org/thirdparty/MidWideAppender", wideIfaces));
+            assertTrue("superclass reaching ch/qos/logback/ behind 20 interfaces MUST latch",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
         } finally {
             ServerEntries.setHookStatusForTests(false, false, false);
         }
+    }
+
+    /**
+     * Verifies Logback XML configuration classes ({@code ConfigurationAction} on 1.2.x and
+     * {@code ConfigurationModelHandlerFull} on 1.3.x-1.5.x) do NOT hold {@code asyncExecutors=false}
+     * on class load or when {@code scan} is absent/false, and latch immediately at the
+     * {@code ScheduledExecutorService.scheduleAtFixedRate} call site when {@code scan="true"}
+     * actually schedules {@code ReconfigureOnChangeTask}.
+     */
+    @Test
+    public void testLogbackXmlScanReloadLatchesOnlyWhenScanScheduled() throws Exception {
+        ClassLoader loader = HonestProtocolAndAsyncTest.class.getClassLoader();
+        ServerEntries entries = new ServerEntries(true, Collections.<String>emptySet(), null);
+        String[][] targets = {
+                {"ch/qos/logback/classic/joran/action/ConfigurationAction", "processScanAttrib"},
+                {"ch/qos/logback/classic/model/processor/ConfigurationModelHandlerFull", "detachedPostProcess"},
+        };
+        try {
+            for (String[] target : targets) {
+                String internalName = target[0];
+                String methodName = target[1];
+                ServerEntries.setHookStatusForTests(false, false, false);
+                KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+
+                byte[] raw = buildLogbackScanConfigClass(internalName, methodName);
+                byte[] transformed = entries.transform(loader, internalName, null, null, raw);
+                assertNotNull("call-site latch must instrument " + internalName, transformed);
+                assertFalse(internalName + " must NOT latch on class load (XML without scan)",
+                        ServerEntries.hasUnhookedAsyncDispatcher());
+                assertFalse(internalName + " must NOT fail async hook",
+                        ServerEntries.hadAsyncHookFailure());
+                assertFalse(internalName + " must NOT set runtime latch on load",
+                        KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+                // Idempotent on re-transform (e.g. second transformer pass).
+                byte[] retransformed = entries.transform(loader, internalName, Object.class, null, transformed);
+                assertNotNull("re-transform must return valid bytes for " + internalName, retransformed);
+
+                Class<?> cls = defineIsolatedClass(loader, internalName.replace('/', '.'), retransformed);
+                Object instance = cls.getDeclaredConstructor().newInstance();
+                Method m = cls.getDeclaredMethod(methodName, boolean.class, ScheduledExecutorService.class);
+
+                final AtomicBoolean latchedBeforeSchedule = new AtomicBoolean();
+                final AtomicInteger scheduleCalls = new AtomicInteger();
+                ScheduledExecutorService mockExec = (ScheduledExecutorService) java.lang.reflect.Proxy.newProxyInstance(
+                        loader,
+                        new Class<?>[]{ScheduledExecutorService.class},
+                        (proxy, method, args) -> {
+                            if ("scheduleAtFixedRate".equals(method.getName())) {
+                                scheduleCalls.incrementAndGet();
+                                latchedBeforeSchedule.set(
+                                        KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+                                return null;
+                            }
+                            return null;
+                        });
+
+                // scan=false: method enters and returns early without calling scheduleAtFixedRate.
+                m.invoke(instance, Boolean.FALSE, mockExec);
+                assertEquals("scan=false must not invoke scheduleAtFixedRate", 0, scheduleCalls.get());
+                assertFalse(internalName + " with scan=false MUST keep asyncExecutors=true",
+                        KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+                // scan=true: reaches scheduleAtFixedRate call site -> latches BEFORE schedule executes.
+                m.invoke(instance, Boolean.TRUE, mockExec);
+                assertEquals("scan=true must invoke scheduleAtFixedRate", 1, scheduleCalls.get());
+                assertTrue(internalName + " with scan=true MUST latch at scheduleAtFixedRate call site",
+                        KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+                assertTrue(internalName + " call-site hook must fire BEFORE scheduleAtFixedRate runs",
+                        latchedBeforeSchedule.get());
+            }
+        } finally {
+            ServerEntries.setHookStatusForTests(false, false, false);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+        }
+    }
+
+    private static byte[] buildLogbackScanConfigClass(String internalName, String methodName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        ctor.visitCode();
+        ctor.visitVarInsn(Opcodes.ALOAD, 0);
+        ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        ctor.visitInsn(Opcodes.RETURN);
+        ctor.visitMaxs(0, 0);
+        ctor.visitEnd();
+
+        // void <methodName>(boolean scan, ScheduledExecutorService exec) {
+        //   if (!scan) return;
+        //   exec.scheduleAtFixedRate(null, 60000L, 60000L, TimeUnit.MILLISECONDS);
+        // }
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, methodName,
+                "(ZLjava/util/concurrent/ScheduledExecutorService;)V", null, null);
+        mv.visitCode();
+        Label skip = new Label();
+        mv.visitVarInsn(Opcodes.ILOAD, 1);
+        mv.visitJumpInsn(Opcodes.IFEQ, skip);
+        mv.visitVarInsn(Opcodes.ALOAD, 2);
+        mv.visitInsn(Opcodes.ACONST_NULL);
+        mv.visitLdcInsn(60000L);
+        mv.visitLdcInsn(60000L);
+        mv.visitFieldInsn(Opcodes.GETSTATIC, "java/util/concurrent/TimeUnit", "MILLISECONDS",
+                "Ljava/util/concurrent/TimeUnit;");
+        mv.visitMethodInsn(Opcodes.INVOKEINTERFACE,
+                "java/util/concurrent/ScheduledExecutorService",
+                "scheduleAtFixedRate",
+                "(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;",
+                true);
+        mv.visitInsn(Opcodes.POP);
+        mv.visitLabel(skip);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
     }
 
     private static void assertSecondaryLatchMethod(ServerEntries entries, ClassLoader loader,
@@ -7527,7 +7698,12 @@ public class HonestProtocolAndAsyncTest {
         if (!"<init>".equals(methodName)) {
             MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, methodName, methodDesc, null, null);
             mv.visitCode();
-            mv.visitInsn(Opcodes.RETURN);
+            if (methodDesc.endsWith(")V")) {
+                mv.visitInsn(Opcodes.RETURN);
+            } else {
+                mv.visitInsn(Opcodes.ACONST_NULL);
+                mv.visitInsn(Opcodes.ARETURN);
+            }
             mv.visitMaxs(1, 1);
             mv.visitEnd();
         }
