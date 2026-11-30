@@ -258,7 +258,9 @@ final class SinkAllowlist {
                     // Logback Core 1.2.x (ch/qos/logback/core/AsyncAppenderBase.java:start):
                     // Dropwizard's default async logging wrapper spawns its single internal
                     // AsyncAppenderBase$Worker daemon thread draining blockingQueue of logging
-                    // events into aai.appendLoopOnAppenders only; never runs user Runnables/lambdas.
+                    // events into aai.appendLoopOnAppenders only. Gated at runtime in
+                    // isAllowlistedThreadStartCaller via ServerEntries.noteLogbackAsyncAppenderAndCheckSafe()
+                    // so any app-included Logback appender/encoder/layout/converter/filter fails closed.
                     "ch.qos.logback.core.AsyncAppenderBase"
             )));
 
@@ -373,6 +375,9 @@ final class SinkAllowlist {
         }
         if (SERVER_THREAD_START_CALLERS.contains(caller)) {
             return true;
+        }
+        if ("ch.qos.logback.core.AsyncAppenderBase".equals(caller)) {
+            return ServerEntries.noteLogbackAsyncAppenderAndCheckSafe();
         }
         if (INFRA_THREAD_CALLERS.contains(caller)) {
             return true;
