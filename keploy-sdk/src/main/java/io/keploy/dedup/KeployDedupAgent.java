@@ -536,8 +536,9 @@ public final class KeployDedupAgent {
 
         startedIndex = index;
         // Start unarmed (complete no-op when Keploy is absent); armed as soon
-        // as a collector connects (TCP connect, live unix data socket, or first
-        // control command/START).
+        // as a collector connects (TCP connect, live unix data socket,
+        // KEPLOY_DEDUP_ATTACH=via-proc at unix bind, or first control
+        // command/START).
         RequestGate.disarm();
         CoverageCollector collector = new CoverageCollector(
                 new JacocoClient(resolveHost(), resolvePort()), index, instrumentation);
@@ -924,6 +925,17 @@ public final class KeployDedupAgent {
         return value.trim().isEmpty() ? null : value.trim();
     }
 
+    /**
+     * Returns whether the launcher declared a deferred via-proc collector
+     * ({@code KEPLOY_DEDUP_ATTACH=via-proc} / {@code -Dkeploy.dedup.attach=via-proc}).
+     * In via-proc mode the collector binds the data socket only at the first
+     * command, so the SDK arms {@link RequestGate} immediately after binding
+     * its Unix control socket before the app serves any pre-test probe traffic.
+     */
+    private static boolean isViaProcAttachDeclared() {
+        return "via-proc".equalsIgnoreCase(envOrProperty("KEPLOY_DEDUP_ATTACH", "keploy.dedup.attach", ""));
+    }
+
     private static String envOrProperty(String envKey, String propertyKey, String defaultValue) {
         String value = System.getenv(envKey);
         if (value == null || value.trim().isEmpty()) {
@@ -1123,8 +1135,10 @@ public final class KeployDedupAgent {
                 throw t;
             }
             serverSocket = socket;
-            // Arm immediately if Keploy's data receiver is already listening.
-            if (receiverKey(publisher.socketFile) != null) {
+            // Arm immediately if Keploy's data receiver is already listening,
+            // or if the launcher declared a via-proc collector will attach
+            // before tests run (KEPLOY_DEDUP_ATTACH=via-proc).
+            if (receiverKey(publisher.socketFile) != null || isViaProcAttachDeclared()) {
                 RequestGate.arm();
             }
         }
