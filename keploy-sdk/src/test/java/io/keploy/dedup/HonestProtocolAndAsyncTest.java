@@ -99,6 +99,7 @@ public class HonestProtocolAndAsyncTest {
     private static final String POD_UID_PROPERTY = "keploy.dedup.pod.uid";
     private static final String POD_NAME_PROPERTY = "keploy.dedup.pod.name";
     private static final String SESSION_ID_PROPERTY = "keploy.dedup.session.id";
+    private static final String ATTACH_PROPERTY = "keploy.dedup.attach";
 
     @Rule
     public TemporaryFolder tmp = new TemporaryFolder();
@@ -172,6 +173,7 @@ public class HonestProtocolAndAsyncTest {
         System.clearProperty(POD_UID_PROPERTY);
         System.clearProperty(POD_NAME_PROPERTY);
         System.clearProperty(SESSION_ID_PROPERTY);
+        System.clearProperty(ATTACH_PROPERTY);
         if (collector != null) {
             collector.close();
             collector = null;
@@ -7778,6 +7780,287 @@ public class HonestProtocolAndAsyncTest {
                 return super.loadClass(name, resolve);
             }
         }.loadClass(binaryName);
+    }
+
+    @Test(timeout = 60000)
+    public void viaProcAttachArmsAtUnixBindSoCompletedPreTestProbeLeavesFirstWindowClean() throws Exception {
+        byte[] shopBytes = new byte[] {21, 22, 23};
+        File classesDir = tmp.newFolder("viaproc-classes");
+        File shop = new File(classesDir, "com/acme/Shop.class");
+        shop.getParentFile().mkdirs();
+        Files.write(shop.toPath(), shopBytes);
+        System.setProperty(CLASS_DIRS_PROPERTY, classesDir.getAbsolutePath());
+        System.setProperty(JACOCO_PORT_PROPERTY, "1");
+        System.setProperty(WARMUP_DISABLED_PROPERTY, "true");
+        System.clearProperty(ENDPOINT_PROPERTY);
+
+        KeployDedupAgent.transformerAdded = true;
+        KeployDedupAgent.executorCallSitesEnabled = true;
+        ServerEntries.restoreCounted(Collections.<String>emptySet());
+        ServerEntries.restoreUncounted(Collections.<String>emptySet());
+        ServerEntries.setHookStatusForTests(false, false, false);
+
+        InProcessScanTest.Agent realAgent = new InProcessScanTest.Agent();
+        boolean[] probes = realAgent.probes(IndexReport.classId(shopBytes), "com/acme/Shop", 4);
+        DeferredRtLoader.agent = realAgent;
+        savedContextLoader = Thread.currentThread().getContextClassLoader();
+        Thread.currentThread().setContextClassLoader(new DeferredRtLoader(getClass().getClassLoader()));
+
+        // Case 1: KEPLOY_DEDUP_ATTACH=via-proc with NO data socket bound yet at start() time
+        // (exact --dedup-via-proc startup sequence). RequestGate must arm at bind() so a
+        // completed pre-test readiness probe leaves the first testcase window completely clean.
+        File sockDir = tmp.newFolder("viaproc-clean");
+        KeployDedupAgent.controlSocketPath = new File(sockDir, "ctrl.sock").getAbsolutePath();
+        KeployDedupAgent.dataSocketPath = new File(sockDir, "data.sock").getAbsolutePath();
+        System.setProperty(ATTACH_PROPERTY, "via-proc");
+
+        org.newsclub.net.unix.AFUNIXServerSocket dataServer = null;
+        try {
+            assertTrue(KeployDedupAgent.start());
+            assertTrue("via-proc attach declaration must arm RequestGate immediately after Unix bind",
+                    RequestGate.isArmed());
+
+            // Simulate OSS readiness probe arriving and finishing before the collector binds
+            // the data socket or sends the first START.
+            Object probeTok = RequestGate.enter();
+            assertFalse("armed pre-test probe must not take the unarmed sentinel path",
+                    RequestGate.isUnarmedToken(probeTok));
+            probes[0] = true;
+            RequestGate.exit(probeTok);
+
+            // Collector now attaches on the first command (via-proc attachApp binds data.sock).
+            java.util.concurrent.BlockingQueue<String> records = new java.util.concurrent.LinkedBlockingQueue<>();
+            dataServer = startUnixDataReceiver(new File(KeployDedupAgent.dataSocketPath), records);
+
+            assertTrue(sendUnixControl("START ts/test-1").startsWith("ACK proto=3"));
+            Object req1 = RequestGate.enter();
+            probes[1] = true;
+            RequestGate.exit(req1);
+            assertTrue(sendUnixControl("END ts/test-1").startsWith("ACK proto=3"));
+
+            String rec1 = nextCoverageRecord(records);
+            assertEquals("{\"id\":\"ts/test-1\",\"executedLinesByFile\":{\"com/acme/Shop\":[1]}}", rec1);
+        } finally {
+            KeployDedupAgent.stop();
+            if (dataServer != null) {
+                dataServer.close();
+            }
+        }
+
+        // Case 2: Fail-closed honesty is preserved when a pre-test request is STILL IN FLIGHT
+        // when START arrives — even with via-proc arming at bind, test-1 must be contaminated.
+        File sockDir2 = tmp.newFolder("viaproc-inflight");
+        KeployDedupAgent.controlSocketPath = new File(sockDir2, "ctrl.sock").getAbsolutePath();
+        KeployDedupAgent.dataSocketPath = new File(sockDir2, "data.sock").getAbsolutePath();
+        System.setProperty(ATTACH_PROPERTY, "via-proc");
+
+        org.newsclub.net.unix.AFUNIXServerSocket dataServer2 = null;
+        Object lingeringTok = null;
+        try {
+            assertTrue(KeployDedupAgent.start());
+            assertTrue(RequestGate.isArmed());
+
+            lingeringTok = RequestGate.enter();
+            java.util.concurrent.BlockingQueue<String> records2 = new java.util.concurrent.LinkedBlockingQueue<>();
+            dataServer2 = startUnixDataReceiver(new File(KeployDedupAgent.dataSocketPath), records2);
+
+            assertTrue(sendUnixControl("START ts/test-inflight").startsWith("ACK proto=3"));
+            Object req = RequestGate.enter();
+            probes[2] = true;
+            RequestGate.exit(req);
+            assertTrue(sendUnixControl("END ts/test-inflight").startsWith("ACK proto=3"));
+
+            String rec = nextCoverageRecord(records2);
+            assertEquals("pre-test request still in flight at START must still contaminate the first window",
+                    "{\"id\":\"ts/test-inflight\",\"executedLinesByFile\":{\"com/acme/Shop\":[2]},"
+                            + "\"contaminated\":[\"tail:prev\"]}",
+                    rec);
+        } finally {
+            if (lingeringTok != null) {
+                RequestGate.exit(lingeringTok);
+            }
+            KeployDedupAgent.stop();
+            if (dataServer2 != null) {
+                dataServer2.close();
+            }
+        }
+    }
+
+    @Test(timeout = 60000)
+    public void withoutViaProcAttachUnixBindRemainsUnarmedAndPreservesArmedMidFlight() throws Exception {
+        byte[] shopBytes = new byte[] {31, 32, 33};
+        File classesDir = tmp.newFolder("unarmed-classes");
+        File shop = new File(classesDir, "com/acme/Shop.class");
+        shop.getParentFile().mkdirs();
+        Files.write(shop.toPath(), shopBytes);
+        System.setProperty(CLASS_DIRS_PROPERTY, classesDir.getAbsolutePath());
+        System.setProperty(JACOCO_PORT_PROPERTY, "1");
+        System.setProperty(WARMUP_DISABLED_PROPERTY, "true");
+        System.clearProperty(ENDPOINT_PROPERTY);
+
+        KeployDedupAgent.transformerAdded = true;
+        KeployDedupAgent.executorCallSitesEnabled = true;
+        ServerEntries.restoreCounted(Collections.<String>emptySet());
+        ServerEntries.restoreUncounted(Collections.<String>emptySet());
+        ServerEntries.setHookStatusForTests(false, false, false);
+
+        InProcessScanTest.Agent realAgent = new InProcessScanTest.Agent();
+        boolean[] probes = realAgent.probes(IndexReport.classId(shopBytes), "com/acme/Shop", 4);
+        DeferredRtLoader.agent = realAgent;
+        savedContextLoader = Thread.currentThread().getContextClassLoader();
+        Thread.currentThread().setContextClassLoader(new DeferredRtLoader(getClass().getClassLoader()));
+
+        String[] nonViaProcValues = new String[] {null, "", "true", "tcp", "user", "via-proc-extra"};
+        for (int i = 0; i < nonViaProcValues.length; i++) {
+            String value = nonViaProcValues[i];
+            if (value == null) {
+                System.clearProperty(ATTACH_PROPERTY);
+            } else {
+                System.setProperty(ATTACH_PROPERTY, value);
+            }
+            File sockDir = tmp.newFolder("unarmed-mode-" + i);
+            KeployDedupAgent.controlSocketPath = new File(sockDir, "ctrl.sock").getAbsolutePath();
+            KeployDedupAgent.dataSocketPath = new File(sockDir, "data.sock").getAbsolutePath();
+
+            org.newsclub.net.unix.AFUNIXServerSocket dataServer = null;
+            try {
+                assertTrue(KeployDedupAgent.start());
+                assertFalse("attach value '" + value + "' must leave RequestGate unarmed at Unix bind",
+                        RequestGate.isArmed());
+
+                // User traffic runs zero-allocation unarmed before any Keploy command arrives.
+                Object userTok = RequestGate.enter();
+                assertTrue("unarmed user traffic must receive static sentinel token for attach=" + value,
+                        RequestGate.isUnarmedToken(userTok));
+                RequestGate.exit(userTok);
+
+                // Only check full START/END contamination on the unset (default user-traffic) case
+                // to keep the loop fast while asserting unarmed semantics for every non-via-proc value.
+                if (value == null) {
+                    java.util.concurrent.BlockingQueue<String> records =
+                            new java.util.concurrent.LinkedBlockingQueue<>();
+                    dataServer = startUnixDataReceiver(new File(KeployDedupAgent.dataSocketPath), records);
+
+                    assertTrue(sendUnixControl("START ts/test-1").startsWith("ACK proto=3"));
+                    Object req1 = RequestGate.enter();
+                    probes[1] = true;
+                    RequestGate.exit(req1);
+                    assertTrue(sendUnixControl("END ts/test-1").startsWith("ACK proto=3"));
+                    assertEquals("first window after unarmed user traffic must keep armed-mid-flight",
+                            "{\"id\":\"ts/test-1\",\"executedLinesByFile\":{\"com/acme/Shop\":[1]},"
+                                    + "\"contaminated\":[\"armed-mid-flight\"]}",
+                            nextCoverageRecord(records));
+
+                    assertTrue(sendUnixControl("START ts/test-2").startsWith("ACK proto=3"));
+                    Object req2 = RequestGate.enter();
+                    probes[2] = true;
+                    RequestGate.exit(req2);
+                    assertTrue(sendUnixControl("END ts/test-2").startsWith("ACK proto=3"));
+                    assertEquals("second armed window must be clean after one-time armed-mid-flight",
+                            "{\"id\":\"ts/test-2\",\"executedLinesByFile\":{\"com/acme/Shop\":[2]}}",
+                            nextCoverageRecord(records));
+                }
+            } finally {
+                KeployDedupAgent.stop();
+                if (dataServer != null) {
+                    dataServer.close();
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 60000)
+    public void viaProcAttachReadsEnvironmentVariableInChildJvm() throws Exception {
+        String javaBin = new File(System.getProperty("java.home"), "bin/java").getAbsolutePath();
+        String cp = System.getProperty("java.class.path");
+
+        for (boolean declareViaProc : new boolean[] {true, false}) {
+            File sockDir = tmp.newFolder("viaproc-env-" + declareViaProc);
+            ProcessBuilder pb = new ProcessBuilder(
+                    javaBin, "-cp", cp, ViaProcEnvProbe.class.getName(),
+                    new File(sockDir, "ctrl.sock").getAbsolutePath(),
+                    new File(sockDir, "data.sock").getAbsolutePath());
+            pb.redirectErrorStream(true);
+            pb.environment().remove("KEPLOY_COVERAGE_ENDPOINT");
+            if (declareViaProc) {
+                pb.environment().put("KEPLOY_DEDUP_ATTACH", "via-proc");
+            } else {
+                pb.environment().remove("KEPLOY_DEDUP_ATTACH");
+            }
+            Process proc = pb.start();
+            StringBuilder out = new StringBuilder();
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    out.append(line).append('\n');
+                }
+            }
+            assertTrue("child JVM exited promptly", proc.waitFor(30, TimeUnit.SECONDS));
+            assertEquals("child JVM rc=0, output=" + out, 0, proc.exitValue());
+            String want = "ARMED=" + declareViaProc;
+            assertTrue("expected '" + want + "' in child JVM output, got:\n" + out,
+                    out.toString().contains(want));
+        }
+    }
+
+    private static org.newsclub.net.unix.AFUNIXServerSocket startUnixDataReceiver(
+            File socketFile, java.util.concurrent.BlockingQueue<String> records) throws IOException {
+        org.newsclub.net.unix.AFUNIXServerSocket server = org.newsclub.net.unix.AFUNIXServerSocket.newInstance();
+        server.bind(org.newsclub.net.unix.AFUNIXSocketAddress.of(socketFile));
+        Thread reader = new Thread(() -> {
+            while (!server.isClosed()) {
+                try (Socket conn = server.accept();
+                     BufferedReader r = new BufferedReader(
+                             new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    StringBuilder sb = new StringBuilder();
+                    String l;
+                    while ((l = r.readLine()) != null) {
+                        sb.append(l);
+                    }
+                    if (sb.length() > 0) {
+                        records.add(sb.toString());
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+        }, "unix-viaproc-data-reader");
+        reader.setDaemon(true);
+        reader.start();
+        return server;
+    }
+
+    private static String nextCoverageRecord(java.util.concurrent.BlockingQueue<String> records)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            long remMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+            String rec = records.poll(remMs, TimeUnit.MILLISECONDS);
+            if (rec == null) {
+                break;
+            }
+            if (!rec.contains("\"kind\":\"index\"") && !rec.contains("\"kind\":\"background\"")) {
+                return rec;
+            }
+        }
+        return null;
+    }
+
+    public static final class ViaProcEnvProbe {
+        public static void main(String[] args) {
+            KeployDedupAgent.controlSocketPath = args[0];
+            KeployDedupAgent.dataSocketPath = args[1];
+            System.setProperty(WARMUP_DISABLED_PROPERTY, "true");
+            try {
+                if (!KeployDedupAgent.start()) {
+                    System.err.println("KeployDedupAgent.start() returned false");
+                    System.exit(2);
+                }
+                System.out.println("ARMED=" + RequestGate.isArmed());
+            } finally {
+                KeployDedupAgent.stop();
+            }
+        }
     }
 
     // Simulates org.jacoco.agent.rt.RT being on the classpath before its
