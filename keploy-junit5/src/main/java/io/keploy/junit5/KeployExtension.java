@@ -182,7 +182,7 @@ public final class KeployExtension implements BeforeAllCallback, BeforeEachCallb
             String d = joining.project.isEmpty() ? System.getProperty("user.dir") : joining.project;
             AgentClient c = new AgentClient(joining.url, joining.token);
             try {
-                c.claim(".", new File(d).getCanonicalPath());
+                c.claim(".", java.nio.file.Paths.get(d).toRealPath().toString());
             } catch (KeployException e) {
                 error = e.getMessage();
                 return;
