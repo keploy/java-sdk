@@ -13,18 +13,20 @@ every rule. It speaks the same wire as go-sdk's `keploytest`,
 
 ## Use
 
-JUnit 5.10 or later (JUnit 6 included), Java 8 or later. The package is not
-published yet: install it from this folder with `mvn install`, then add it to
-the test scope:
+Supports Linux, macOS, and Windows with JUnit 5.10 or later (JUnit 6 included)
+and Java 8 or later. Add `keploy-junit5` to the test scope from Maven Central:
 
 ```xml
 <dependency>
   <groupId>io.keploy</groupId>
   <artifactId>keploy-junit5</artifactId>
-  <version>0.1.0-SNAPSHOT</version>
+  <version>0.1.0</version>
   <scope>test</scope>
 </dependency>
 ```
+
+To test a local checkout instead, run `mvn install` in this folder and use
+`<version>0.1.0-SNAPSHOT</version>`.
 
 Let JUnit load it for the whole run, in `src/test/resources/junit-platform.properties`:
 
@@ -45,16 +47,36 @@ mock:
   command: mvn test   # CI's test command
 ```
 
-Then run the suite under keploy with `KEPLOY_PROVEN=1`, in one test JVM.
-`--local` keeps the recording on disk, in `keploy/<name>/`:
+On Windows, if `mock.command` includes backslashes (such as `.\mvnw.cmd test`),
+leave the value unquoted or wrap it in single quotes (`'.\mvnw.cmd test'`) so
+YAML does not treat backslashes as escape sequences.
+
+Then run the suite under keploy (`v3.10.1` or later) with `KEPLOY_PROVEN=1`,
+in one test JVM. `--local` keeps the recording on disk, in `keploy/<name>/`:
+
+Linux / macOS (`bash` / `zsh`):
 
 ```sh
 KEPLOY_PROVEN=1 keploy mock record --local -c "mvn test"
 KEPLOY_PROVEN=1 keploy mock replay --local -c "mvn test"
 ```
 
+Windows (PowerShell):
+
+```powershell
+$env:KEPLOY_PROVEN = "1"
+keploy mock record --local -c "mvn test"
+keploy mock replay --local -c "mvn test"
+```
+
+On Linux and macOS, keploy freezes the clock for the test JVM; on Windows,
+non-Go test processes run on the real clock (keploy prints a notice once per
+run and marks the recording).
+
 Without keploy (`KEPLOY_MOCK_AGENT` unset or `off`) the extension does
-nothing, and the suite runs as plain JUnit.
+nothing, and the suite runs as plain JUnit. Its end-to-end lane (`e2e/lane.sh`)
+builds and installs the jar into a fresh Maven project and runs record/replay
+on Linux, macOS, and Windows.
 
 ## What it does under keploy
 

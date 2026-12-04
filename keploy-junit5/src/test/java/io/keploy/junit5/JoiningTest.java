@@ -8,6 +8,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.function.LongPredicate;
@@ -87,6 +89,13 @@ class JoiningTest {
 
     @Test
     void readsItsAncestorsFromProc() throws IOException {
+        assertTrue(Joining.pid() > 0);
+        assertEquals(-1, Joining.parent("no-such-process"));
+        if (!Files.exists(Paths.get("/proc/self/stat"))) {
+            // Without /proc (macOS, Windows), runsInsideProc takes the marker at its word.
+            assertTrue(Joining.runsInsideProc(999999));
+            return;
+        }
         long self = Long.parseLong(new File("/proc/self").getCanonicalFile().getName());
         assertEquals(self, Joining.pid());
         long parent = Joining.parent("self");
@@ -95,7 +104,6 @@ class JoiningTest {
         assertTrue(Joining.runsInsideProc(Joining.parent(Long.toString(parent))));
         assertTrue(Joining.runsInsideProc(1));
         assertFalse(Joining.runsInsideProc(self));
-        assertEquals(-1, Joining.parent("no-such-process"));
     }
 
     @Test

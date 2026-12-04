@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -40,10 +41,16 @@ class ExtensionTest {
     void start(@TempDir Path tmp) throws IOException {
         agent = new FakeAgent();
         FakeAgent.LOG.clear();
-        // keploy's project folder through a symlink: the claim names the folder itself.
+        // keploy's project folder through a symlink when supported: the claim names the folder itself.
         Path real = Files.createDirectory(tmp.resolve("real"));
         project = real.toFile().getCanonicalPath();
-        KeployExtension.use(new KeployExtension.Run(joining(Files.createSymbolicLink(tmp.resolve("link"), real).toString())));
+        Path projectPath = real;
+        try {
+            projectPath = Files.createSymbolicLink(tmp.resolve("link"), real);
+        } catch (FileSystemException | UnsupportedOperationException ignored) {
+            // Unprivileged Windows environments without Developer Mode cannot create symlinks.
+        }
+        KeployExtension.use(new KeployExtension.Run(joining(projectPath.toString())));
     }
 
     @AfterEach

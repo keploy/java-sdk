@@ -140,10 +140,13 @@ jobs:
           java-version: "17"
       - name: Release build, unsigned
         run: mvn -B -ntp -P release -DskipTests -Dgpg.skip clean verify
-      - name: The release carries its jar, sources and javadoc
+      - name: The release carries its jar, sources, javadoc, service provider, and LICENSE
         run: |
           v=$(mvn -B -ntp -q help:evaluate -Dexpression=project.version -DforceStdout)
           for f in "keploy-junit5-$v.jar" "keploy-junit5-$v-sources.jar" "keploy-junit5-$v-javadoc.jar"; do
             test -s "target/$f" || { echo "::error::the release would ship without $f"; exit 1; }
           done
           unzip -l "target/keploy-junit5-$v.jar" | grep -q 'io/keploy/junit5/' || { echo "::error::keploy-junit5-$v.jar holds no io/keploy/junit5 classes"; exit 1; }
+          unzip -l "target/keploy-junit5-$v.jar" | grep -q 'META-INF/services/org.junit.jupiter.api.extension.Extension' || { echo "::error::keploy-junit5-$v.jar holds no JUnit 5 service registration"; exit 1; }
+          unzip -l "target/keploy-junit5-$v.jar" | grep -q 'META-INF/LICENSE.txt' || { echo "::error::keploy-junit5-$v.jar holds no META-INF/LICENSE.txt"; exit 1; }
+          unzip -l "target/keploy-junit5-$v-sources.jar" | grep -q 'META-INF/LICENSE.txt' || { echo "::error::keploy-junit5-$v-sources.jar holds no META-INF/LICENSE.txt"; exit 1; }
