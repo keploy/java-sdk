@@ -78,3 +78,30 @@ jobs:
         run: |
           mvn -B -P release -Dgpg.skip -DskipTests verify
           sha256sum -c "$RUNNER_TEMP/keploy-sdk-jars.sha256"
+
+  smoke-jdk27:
+    name: JDK 27 embedded JaCoCo smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 to build keploy-sdk
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Build keploy-sdk jar
+        run: mvn -B -DskipTests package
+
+      - name: Set up JDK 27 for target app runtime
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "27"
+
+      - name: Smoke test JDK 27 app (class major 71) with embedded JaCoCo 0.8.16
+        run: ./scripts/smoke-jdk27.sh

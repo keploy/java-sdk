@@ -6,9 +6,9 @@ It collects per-testcase Java coverage during Keploy replay and sends that cover
 
 The repository contains only the dedup-focused `keploy-sdk` module.
 
-Supported runtimes in CI today are Java 8, 17, and 21.
+Supported runtimes in CI today are Java 8, 11, 17, and 21 (+ JDK 27 smoke).
 
-Dynamic dedup works on applications compiled up to **Java 26**. See
+Dynamic dedup works on applications compiled up to **Java 27**. See
 [Supported Java versions](#supported-java-versions) for where that ceiling comes
 from and how to raise it.
 
@@ -91,7 +91,7 @@ test's coverage would be measured. Application code should not import `io.keploy
 java -javaagent:/path/to/keploy-sdk.jar -jar your-app.jar
 ```
 
-It carries the JaCoCo agent (`jacocoagent.jar`, JaCoCo 0.8.15, EPL-2.0,
+It carries the JaCoCo agent (`jacocoagent.jar`, JaCoCo 0.8.16, EPL-2.0,
 unchanged, at `io/keploy/dedup/jacocoagent.jar`; see
 `META-INF/THIRD-PARTY-NOTICES.txt` in the jar) and starts it itself, before the
 app's `main`, with `includes=` set to the app's own classes, which it finds from
@@ -100,7 +100,7 @@ how the JVM was launched (Spring Boot, Jib, shaded and plain jars, class dirs;
 classes, not every library class the app loads. The startup log says which:
 
 ```
-INFO: Keploy dedup: started JaCoCo 0.8.15 on the app's <n> classes alone (includes=com.example.shop.*)
+INFO: Keploy dedup: started JaCoCo 0.8.16 on the app's <n> classes alone (includes=com.example.shop.*)
 ```
 
 When the SDK cannot tell the app's classes from its libraries, it says so at
@@ -110,7 +110,7 @@ app's class dirs and jars to fix that.
 An app that ships its own `org.jacoco.agent` (any JaCoCo version) keeps it, and
 the SDK keeps its own: `keploy-sdk.jar` holds none of that artifact's classes,
 and its `jacocoagent.jar` is not where that artifact's `AgentJar` looks, so the
-SDK starts JaCoCo 0.8.15 whether the app's jar comes before or after
+SDK starts JaCoCo 0.8.16 whether the app's jar comes before or after
 `keploy-sdk.jar` on the class path, and the app's `AgentJar` reads the app's own
 `jacocoagent.jar`, also in a Spring Boot fat jar.
 
@@ -173,10 +173,10 @@ supported ceiling is the lower of two limits — not one:
 
 | Component | Role | Reads up to |
 | --- | --- | --- |
-| `jacocoagent.jar` (carried in `keploy-sdk.jar`; on k8s, the k8s-proxy init image's) | analyzes coverage | Java 26 (JaCoCo 0.8.15) |
-| `keploy-sdk.jar` (this repo) | instruments the app, via the ASM shaded in through `org.jacoco:org.jacoco.core` | Java 26 (jacoco.core 0.8.15) |
+| `jacocoagent.jar` (carried in `keploy-sdk.jar`; on k8s, the k8s-proxy init image's) | analyzes coverage | Java 27 (JaCoCo 0.8.16) |
+| `keploy-sdk.jar` (this repo) | instruments the app, via the ASM shaded in through `org.jacoco:org.jacoco.core` | Java 27 (jacoco.core 0.8.16) |
 
-Both currently sit at **Java 26**, so that is the effective ceiling.
+Both currently sit at **Java 27**, so that is the effective ceiling.
 
 The floor is **Java 8**. keploy-sdk's and keploy-junit5's own code is compiled
 for Java 8 (class file version 52), and, when built on JDK 9 or later (the
@@ -208,10 +208,14 @@ reason instead of failing silently.
 1. Bump `jacoco.version` in `keploy-sdk/pom.xml` (both `org.jacoco.core` and the
    `jacocoagent.jar` the SDK carries), change the JaCoCo and ASM versions named in
    `keploy-sdk/src/main/resources/META-INF/THIRD-PARTY-NOTICES.txt` and in this
-   README to match, and cut a release.
-2. In k8s-proxy, bump `KEPLOY_SDK_VERSION` (`build/dedup-jars/build.sh`) to that
-   release, and set `BundledJaCoCoVersion`, `JaCoCoOfficialMaxJava` and
-   `SDKShadedASMMaxJava` in `pkg/platform/dedupinject/jacocompat.go`.
+   README to match, update the build-table `.build` goldens (`java-dedup.build`
+   and `edge.build`), update `Java27BytecodeSupportTest` and
+   `scripts/smoke-jdk27.sh` for the new ceiling, and cut a release.
+2. In k8s-proxy, update `BundledJaCoCoVersion`, `BundledJaCoCoZipSHA256`,
+   `JaCoCoOfficialMaxJava`, `SDKShadedASMMaxJava`, `BundledJavaSDKVersion`,
+   `BundledJavaSDKJarSHA256`, and `BundledDedupJarsRevision` in
+   `pkg/platform/dedupinject/jacocompat.go` (alongside
+   `.woodpecker/dedup-images-release.yml` and `tools/imagelicenses/images.go`).
 
 Take the Java number from JaCoCo's
 [release notes](https://www.jacoco.org/jacoco/trunk/doc/changes.html) — the
