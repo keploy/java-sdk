@@ -93,7 +93,7 @@ public class ForkedAsyncAndHonestyTest {
             assertTrue("k8s external-JaCoCo prefix mode must declare asyncExecutors=true",
                     hello.get("asyncExecutors").getAsBoolean());
 
-            // 1. Fast supplier with slow synchronous dependent: supplyAsync(20ms, pool).thenAccept(350ms audit)
+            // 1. Fast supplier with slow synchronous dependent: supplyAsync(latch-gated, pool).thenAccept(350ms audit)
             //    with endWait=80ms -> MUST report windowCut:true while audit runs!
             String cov1 = app.runHttpTest("ts/cf-dep", "/cf-then-accept?ms=350");
             assertTrue("CF dependent thenAccept(audit) must keep window open and trigger windowCut: " + cov1,
