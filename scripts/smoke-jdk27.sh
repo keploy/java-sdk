@@ -188,7 +188,7 @@ public final class Jdk27SmokeHarness {
             output.flush();
             String ack = readAll(socket.getInputStream());
             String pattern = "^ACK proto=3 caps=windowCut=" + wantWindowCut
-                    + ",contaminated=true,classMismatch=true,background=(true|false),ackId=true,asyncExecutors="
+                    + ",contaminated=true,classMismatch=true,background=true,ackId=true,asyncExecutors="
                     + (wantWindowCut ? "(true|false)" : "false")
                     + ",listenerContamination=(true|false)\\n$";
             if (!ack.matches(pattern)) {

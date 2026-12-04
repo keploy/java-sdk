@@ -6,7 +6,7 @@ It collects per-testcase Java coverage during Keploy replay and sends that cover
 
 The repository contains only the dedup-focused `keploy-sdk` module.
 
-Supported runtimes in CI today are Java 8, 17, and 21.
+Supported runtimes in CI today are Java 8, 11, 17, and 21 (+ JDK 27 smoke).
 
 Dynamic dedup works on applications compiled up to **Java 27**. See
 [Supported Java versions](#supported-java-versions) for where that ceiling comes
@@ -208,10 +208,14 @@ reason instead of failing silently.
 1. Bump `jacoco.version` in `keploy-sdk/pom.xml` (both `org.jacoco.core` and the
    `jacocoagent.jar` the SDK carries), change the JaCoCo and ASM versions named in
    `keploy-sdk/src/main/resources/META-INF/THIRD-PARTY-NOTICES.txt` and in this
-   README to match, and cut a release.
-2. In k8s-proxy, bump `KEPLOY_SDK_VERSION` (`build/dedup-jars/build.sh`) to that
-   release, and set `BundledJaCoCoVersion`, `JaCoCoOfficialMaxJava` and
-   `SDKShadedASMMaxJava` in `pkg/platform/dedupinject/jacocompat.go`.
+   README to match, update the build-table `.build` goldens (`java-dedup.build`
+   and `edge.build`), update `Java27BytecodeSupportTest` and
+   `scripts/smoke-jdk27.sh` for the new ceiling, and cut a release.
+2. In k8s-proxy, update `BundledJaCoCoVersion`, `BundledJaCoCoZipSHA256`,
+   `JaCoCoOfficialMaxJava`, `SDKShadedASMMaxJava`, `BundledJavaSDKVersion`,
+   `BundledJavaSDKJarSHA256`, and `BundledDedupJarsRevision` in
+   `pkg/platform/dedupinject/jacocompat.go` (alongside
+   `.woodpecker/dedup-images-release.yml` and `tools/imagelicenses/images.go`).
 
 Take the Java number from JaCoCo's
 [release notes](https://www.jacoco.org/jacoco/trunk/doc/changes.html) — the
