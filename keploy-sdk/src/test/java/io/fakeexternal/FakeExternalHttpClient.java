@@ -1,7 +1,9 @@
 package io.fakeexternal;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.function.LongConsumer;
 
 /**
@@ -48,6 +50,19 @@ public final class FakeExternalHttpClient {
     public static CompletableFuture<String> fetchAsync(final long delayMs, final String body) {
         final CompletableFuture<String> future = new CompletableFuture<>();
         runAsync(delayMs, () -> future.complete(body));
+        return future;
+    }
+
+    public static CompletableFuture<String> fetchAsync(final CountDownLatch readyToComplete, final String body) {
+        final CompletableFuture<String> future = new CompletableFuture<>();
+        LOOP.offer(() -> {
+            try {
+                readyToComplete.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            future.complete(body);
+        });
         return future;
     }
 

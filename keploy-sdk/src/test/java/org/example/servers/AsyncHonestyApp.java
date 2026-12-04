@@ -257,13 +257,27 @@ public final class AsyncHonestyApp {
                 });
             } else if ("/cf-then-accept".equals(path)) {
                 // Fast supplier followed by a slow synchronous thenAccept(audit) dependent.
-                CompletableFuture.supplyAsync(() -> {
-                    sleepQuietly(20);
-                    return "result";
-                }, PLAIN_POOL).thenAccept(v -> {
-                    sleepQuietly(ms);
-                    AsyncTail.ran();
-                });
+                // Gate the supplier on a latch released after thenAccept attaches and the
+                // HTTP response flushes so a busy CPU cannot complete the future early and
+                // run thenAccept inline on the servlet thread.
+                final java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(1);
+                try {
+                    CompletableFuture.supplyAsync(() -> {
+                        try {
+                            gate.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return "result";
+                    }, PLAIN_POOL).thenAccept(v -> {
+                        sleepQuietly(ms);
+                        AsyncTail.ran();
+                    });
+                    writeOk(resp);
+                } finally {
+                    gate.countDown();
+                }
+                return;
             } else if ("/cf-then-apply-async".equals(path)) {
                 CompletableFuture.supplyAsync(() -> "seed", PLAIN_POOL)
                         .thenApplyAsync(v -> {
@@ -290,13 +304,21 @@ public final class AsyncHonestyApp {
             } else if ("/external-cf-dependent".equals(path)) {
                 // Simulates an external library future (e.g., HttpClient.sendAsync)
                 // completed on an external event-loop thread, with app code attaching
-                // a plain .thenAccept(audit) dependent.
-                final CompletableFuture<String> externalFuture =
-                        io.fakeexternal.FakeExternalHttpClient.fetchAsync(25, "http-200");
-                externalFuture.thenAccept(v -> {
-                    sleepQuietly(ms);
-                    AsyncTail.ran();
-                });
+                // a plain .thenAccept(audit) dependent. Gate completion on a latch
+                // released after thenAccept attaches and the HTTP response flushes.
+                final java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(1);
+                try {
+                    final CompletableFuture<String> externalFuture =
+                            io.fakeexternal.FakeExternalHttpClient.fetchAsync(gate, "http-200");
+                    externalFuture.thenAccept(v -> {
+                        sleepQuietly(ms);
+                        AsyncTail.ran();
+                    });
+                    writeOk(resp);
+                } finally {
+                    gate.countDown();
+                }
+                return;
             } else if ("/completion-stage-async".equals(path)) {
                 CompletionStage<String> stage = CompletableFuture.completedFuture("seed");
                 stage.thenApplyAsync(v -> {
@@ -445,6 +467,10 @@ public final class AsyncHonestyApp {
             } else {
                 Tail.ran();
             }
+            writeOk(resp);
+        }
+
+        private static void writeOk(HttpServletResponse resp) throws IOException {
             byte[] body = "ok".getBytes(StandardCharsets.UTF_8);
             resp.setContentType("text/plain");
             resp.setContentLength(body.length);
