@@ -729,9 +729,11 @@ public final class KeployDedupAgent {
     }
 
     // endWaitMillis is how long a test's END waits for the requests that
-    // came in since its START to finish: KEPLOY_JAVA_END_WAIT_MS (or
-    // keploy.java.end.wait.ms), 200 by default, 2000 at most; 0 turns the
-    // wait and the count off.
+    // came in since its START to finish, and the same upper bound START uses
+    // to drain an in-flight pre-test or inter-test request (armed unnamed
+    // window or pre-arming unarmed request) before clearing probes:
+    // KEPLOY_JAVA_END_WAIT_MS (or keploy.java.end.wait.ms), 200 by default,
+    // 2000 at most; 0 turns both waits and server request counting off.
     static long endWaitMillis() {
         String value = envOrProperty("KEPLOY_JAVA_END_WAIT_MS", "keploy.java.end.wait.ms", "").trim();
         if (value.isEmpty()) {

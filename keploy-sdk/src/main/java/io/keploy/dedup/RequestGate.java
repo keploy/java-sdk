@@ -94,6 +94,8 @@ public final class RequestGate {
     // keeps marking every subsequent window "armed-mid-flight" until exit().
     private static final Object UNARMED_TOKEN = new Object();
     private static final LongAdder UNARMED_IN_FLIGHT = new LongAdder();
+    private static volatile Thread unarmedWaiter;
+    private static volatile boolean unarmedDrainAttempted = false;
 
     // Exact container-internal listener bridge classes skipped ONLY on
     // container-native listener interfaces (never on Servlet HttpSession*Listener
@@ -540,6 +542,10 @@ public final class RequestGate {
             UNARMED_REQUEST_DEPTH.set(Integer.valueOf(cur.intValue() - 1));
         }
         UNARMED_IN_FLIGHT.decrement();
+        Thread waiter = unarmedWaiter;
+        if (waiter != null && UNARMED_IN_FLIGHT.sum() <= 0L) {
+            LockSupport.unpark(waiter);
+        }
     }
 
     static boolean isInsideUnarmedRequest() {
@@ -584,6 +590,8 @@ public final class RequestGate {
         unarmedEntered = false;
         pendingArmedMidFlight = false;
         lastUnarmedHandOffNanos = 0L;
+        unarmedWaiter = null;
+        unarmedDrainAttempted = false;
         UNARMED_REQUEST_DEPTH.remove();
         ARMED_MID_FLIGHT_CONSUMED.set(false);
         externalUntrackedTailPending = false;
@@ -4612,10 +4620,11 @@ public final class RequestGate {
     }
 
     // open(testId, prevActiveTestId, preWindowDrainNanos, waitedOut) opens a
-    // fresh test window, optionally draining an unnamed pre-test/inter-test
-    // Window(null) up to preWindowDrainNanos, records armed-mid-flight while
-    // any unarmed request/job remains in flight (or once after unarmed traffic
-    // occurred prior to arming), and marks the new window contaminated
+    // fresh test window, optionally draining in-flight pre-arming unarmed
+    // requests and an unnamed pre-test/inter-test Window(null) up to a shared
+    // preWindowDrainNanos budget, records armed-mid-flight while any unarmed
+    // request/job remains in flight (or once after unarmed traffic occurred
+    // prior to arming), and marks the new window contaminated
     // ("tail:<prevTestId>") if the previous test was cut, unclosed, had a
     // blind untracked async hand-off, or any prior window still has
     // running > 0 or live tracked handles. Returns true if any tail:,
@@ -4624,6 +4633,27 @@ public final class RequestGate {
     static boolean open(String testId, String prevActiveTestId, long preWindowDrainNanos, boolean[] waitedOut) {
         arm();
         drainDeadHands();
+        boolean noPrevTest = prevActiveTestId == null || prevActiveTestId.isEmpty();
+        long remainingDrainNanos = Math.max(0L, preWindowDrainNanos);
+        boolean waited = false;
+        if (remainingDrainNanos > 0L
+                && noPrevTest
+                && !unarmedDrainAttempted
+                && UNARMED_IN_FLIGHT.sum() > 0L) {
+            long drainStart = System.nanoTime();
+            boolean drainedUnarmed = drainUnarmed(remainingDrainNanos);
+            if (drainedUnarmed) {
+                waited = true;
+                if (UNARMED_IN_FLIGHT.sum() > 0L) {
+                    // Remember a timed-out unarmed drain so subsequent STARTs
+                    // do not re-pay the bound for the same stuck unarmed request
+                    // (which still stamps armed-mid-flight fail-closed below).
+                    unarmedDrainAttempted = true;
+                }
+                long elapsed = Math.max(0L, System.nanoTime() - drainStart);
+                remainingDrainNanos = Math.max(0L, remainingDrainNanos - elapsed);
+            }
+        }
         long now = System.nanoTime();
         Window next = new Window(testId);
         if (UNARMED_IN_FLIGHT.sum() > 0) {
@@ -4640,17 +4670,18 @@ public final class RequestGate {
             next.contaminate("armed-mid-flight");
         }
         Window prev = current;
-        boolean waited = false;
-        if (preWindowDrainNanos > 0L
+        if (remainingDrainNanos > 0L
                 && prev != null
                 && prev.testId == null
-                && (prevActiveTestId == null || prevActiveTestId.isEmpty())) {
+                && noPrevTest) {
             prev.sweepCancelledFutures();
             if (prev.running.get() > 0) {
                 // Detach prev before waiting so no new incoming request can
                 // join it and starve the drain.
                 current = new Window(null);
-                waited = drainPreWindow(prev, preWindowDrainNanos);
+                if (drainPreWindow(prev, remainingDrainNanos)) {
+                    waited = true;
+                }
                 now = System.nanoTime();
                 inspectAndRetainPrev(prev, null, now);
                 prev = current;
@@ -4719,6 +4750,29 @@ public final class RequestGate {
             }
         }
         return next.hasOpeningTail();
+    }
+
+    private static boolean drainUnarmed(long timeoutNanos) {
+        if (timeoutNanos <= 0L || UNARMED_IN_FLIGHT.sum() <= 0L) {
+            return false;
+        }
+        // Set before re-checking UNARMED_IN_FLIGHT: an exitUnarmed() that takes
+        // the sum to 0 after that read finds unarmedWaiter and wakes it, and
+        // one that took it to 0 before is seen by the read.
+        unarmedWaiter = Thread.currentThread();
+        try {
+            long deadline = System.nanoTime() + timeoutNanos;
+            while (UNARMED_IN_FLIGHT.sum() > 0L) {
+                long left = deadline - System.nanoTime();
+                if (left <= 0L || Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+                LockSupport.parkNanos(RequestGate.class, left);
+            }
+        } finally {
+            unarmedWaiter = null;
+        }
+        return true;
     }
 
     private static boolean drainPreWindow(Window window, long timeoutNanos) {
