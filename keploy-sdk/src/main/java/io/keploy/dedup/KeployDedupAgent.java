@@ -729,9 +729,11 @@ public final class KeployDedupAgent {
     }
 
     // endWaitMillis is how long a test's END waits for the requests that
-    // came in since its START to finish: KEPLOY_JAVA_END_WAIT_MS (or
-    // keploy.java.end.wait.ms), 200 by default, 2000 at most; 0 turns the
-    // wait and the count off.
+    // came in since its START to finish, and the same upper bound START uses
+    // to drain an in-flight pre-test or inter-test request (armed unnamed
+    // window or pre-arming unarmed request) before clearing probes:
+    // KEPLOY_JAVA_END_WAIT_MS (or keploy.java.end.wait.ms), 200 by default,
+    // 2000 at most; 0 turns both waits and server request counting off.
     static long endWaitMillis() {
         String value = envOrProperty("KEPLOY_JAVA_END_WAIT_MS", "keploy.java.end.wait.ms", "").trim();
         if (value.isEmpty()) {
@@ -2159,14 +2161,24 @@ public final class KeployDedupAgent {
         // added any tail:, job-tail:, or armed-mid-flight contamination.
         private boolean begin(String testId, String prevActiveTestId, Phases phases, List<ProbeScan.Hit> cleared,
                 boolean[] suppressBackground) {
-            // A job running now, or that starts before END reads the hits,
-            // runs in this test's window: opened before the clear, as what
-            // a job ran before is cleared only once it has ended.
-            boolean jobTail = JobGate.open();
             // This test's requests come in from now on; END waits for them
-            // alone. Any cut/lingering prior window marks this window
-            // contaminated ("tail:<prevTestId>") until drained.
-            boolean reqTail = RequestGate.open(testId, prevActiveTestId);
+            // alone. Drain any unnamed pre-test/inter-test request (e.g., a
+            // readiness probe whose HTTP 200 flushed while the server is still
+            // unwinding post-response logging or channel recycle) up to
+            // endWaitMillis before opening the test window and clearing probes.
+            // Any unclosed prior test or cut/lingering prior window still marks
+            // this window contaminated ("tail:<prevTestId>") until drained.
+            long preDrainNanos = endWaitMillis > 0 ? TimeUnit.MILLISECONDS.toNanos(endWaitMillis) : 0L;
+            boolean[] waited = {false};
+            boolean reqTail = RequestGate.open(testId, prevActiveTestId, preDrainNanos, waited);
+            if (waited[0]) {
+                phases.mark("requests");
+            }
+            // A job running now, or that starts before END reads the hits,
+            // runs in this test's window: opened after any pre-window drain and
+            // before the clear, as what a job ran before is cleared only once
+            // it has ended.
+            boolean jobTail = JobGate.open();
             if (suppressBackground != null && suppressBackground.length > 0) {
                 suppressBackground[0] = jobTail || reqTail;
             }

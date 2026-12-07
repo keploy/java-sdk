@@ -7887,6 +7887,818 @@ public class HonestProtocolAndAsyncTest {
     }
 
     @Test(timeout = 60000)
+    public void startDrainsUnwindingPreTestProbeWhilePreservingFailClosedContamination() throws Exception {
+        byte[] shopBytes = new byte[] {41, 42, 43};
+        File classesDir = tmp.newFolder("start-drain-classes");
+        File shop = new File(classesDir, "com/acme/Shop.class");
+        shop.getParentFile().mkdirs();
+        Files.write(shop.toPath(), shopBytes);
+        System.setProperty(CLASS_DIRS_PROPERTY, classesDir.getAbsolutePath());
+        System.setProperty(JACOCO_PORT_PROPERTY, "1");
+        System.setProperty(WARMUP_DISABLED_PROPERTY, "true");
+        System.clearProperty(ENDPOINT_PROPERTY);
+
+        KeployDedupAgent.transformerAdded = true;
+        KeployDedupAgent.executorCallSitesEnabled = true;
+        ServerEntries.restoreCounted(Collections.<String>emptySet());
+        ServerEntries.restoreUncounted(Collections.<String>emptySet());
+        ServerEntries.setHookStatusForTests(false, false, false);
+
+        InProcessScanTest.Agent realAgent = new InProcessScanTest.Agent();
+        final boolean[] probes = realAgent.probes(IndexReport.classId(shopBytes), "com/acme/Shop", 9);
+        DeferredRtLoader.agent = realAgent;
+        savedContextLoader = Thread.currentThread().getContextClassLoader();
+        Thread.currentThread().setContextClassLoader(new DeferredRtLoader(getClass().getClassLoader()));
+
+        // Case 1: Pre-test /healthz still unwinding post-response (e.g. Jetty RequestLog
+        // and HttpChannel recycle) exits 15ms after START arrives. START must drain the
+        // unnamed pre-test window before resetting probes so test-1 sees neither leaked
+        // probe 0 nor tail:prev. Also verify an inter-test probe between test-1 and test-2.
+        File sockDir1 = tmp.newFolder("start-drain-unwind");
+        KeployDedupAgent.controlSocketPath = new File(sockDir1, "ctrl.sock").getAbsolutePath();
+        KeployDedupAgent.dataSocketPath = new File(sockDir1, "data.sock").getAbsolutePath();
+        System.setProperty(ATTACH_PROPERTY, "via-proc");
+        System.setProperty(END_WAIT_PROPERTY, "500");
+
+        org.newsclub.net.unix.AFUNIXServerSocket dataServer1 = null;
+        try {
+            assertTrue(KeployDedupAgent.start());
+            assertTrue(RequestGate.isArmed());
+
+            final CountDownLatch probeEntered = new CountDownLatch(1);
+            final CountDownLatch releaseProbe = new CountDownLatch(1);
+            final AtomicBoolean probeExited = new AtomicBoolean(false);
+            Thread probeThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    Object tok = RequestGate.enter();
+                    probeEntered.countDown();
+                    try {
+                        releaseProbe.await(5, TimeUnit.SECONDS);
+                        Thread.sleep(40);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        // Simulate late post-response code running right before HttpChannel.handle() exits.
+                        probes[0] = true;
+                        probeExited.set(true);
+                        RequestGate.exit(tok);
+                    }
+                }
+            }, "pretest-healthz-unwind");
+            probeThread.start();
+            assertTrue("pre-test probe thread must enter RequestGate before START",
+                    probeEntered.await(5, TimeUnit.SECONDS));
+
+            java.util.concurrent.BlockingQueue<String> records1 = new LinkedBlockingQueue<>();
+            dataServer1 = startUnixDataReceiver(new File(KeployDedupAgent.dataSocketPath), records1);
+
+            releaseProbe.countDown();
+            assertTrue(sendUnixControl("START ts/test-1").startsWith("ACK proto=3"));
+            assertTrue("pre-test probe must have completed before START returned", probeExited.get());
+            probeThread.join(5000);
+
+            Object req1 = RequestGate.enter();
+            probes[1] = true;
+            RequestGate.exit(req1);
+            assertTrue(sendUnixControl("END ts/test-1").startsWith("ACK proto=3"));
+
+            String rec1 = nextCoverageRecord(records1);
+            assertEquals("unwinding pre-test probe must drain cleanly before probe reset",
+                    "{\"id\":\"ts/test-1\",\"executedLinesByFile\":{\"com/acme/Shop\":[1]}}",
+                    rec1);
+
+            // Inter-test readiness probe unwinding during START of test-2 must also drain cleanly.
+            final CountDownLatch interEntered = new CountDownLatch(1);
+            final CountDownLatch interRelease = new CountDownLatch(1);
+            Thread interThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    Object tok = RequestGate.enter();
+                    interEntered.countDown();
+                    try {
+                        interRelease.await(5, TimeUnit.SECONDS);
+                        Thread.sleep(40);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        probes[2] = true;
+                        RequestGate.exit(tok);
+                    }
+                }
+            }, "intertest-probe-unwind");
+            interThread.start();
+            assertTrue(interEntered.await(5, TimeUnit.SECONDS));
+            interRelease.countDown();
+
+            assertTrue(sendUnixControl("START ts/test-2").startsWith("ACK proto=3"));
+            interThread.join(5000);
+
+            Object req2 = RequestGate.enter();
+            probes[3] = true;
+            RequestGate.exit(req2);
+            assertTrue(sendUnixControl("END ts/test-2").startsWith("ACK proto=3"));
+
+            String rec2 = nextCoverageRecord(records1);
+            assertEquals("unwinding inter-test probe must drain cleanly before probe reset",
+                    "{\"id\":\"ts/test-2\",\"executedLinesByFile\":{\"com/acme/Shop\":[3]}}",
+                    rec2);
+        } finally {
+            KeployDedupAgent.stop();
+            if (dataServer1 != null) {
+                dataServer1.close();
+            }
+        }
+
+        // Case 2: Stuck pre-test request held past endWaitMillis must STILL contaminate with tail:prev.
+        File sockDir2 = tmp.newFolder("start-drain-stuck");
+        KeployDedupAgent.controlSocketPath = new File(sockDir2, "ctrl.sock").getAbsolutePath();
+        KeployDedupAgent.dataSocketPath = new File(sockDir2, "data.sock").getAbsolutePath();
+        System.setProperty(ATTACH_PROPERTY, "via-proc");
+        System.setProperty(END_WAIT_PROPERTY, "50");
+
+        org.newsclub.net.unix.AFUNIXServerSocket dataServer2 = null;
+        Object stuckTok = null;
+        try {
+            assertTrue(KeployDedupAgent.start());
+            stuckTok = RequestGate.enter();
+
+            java.util.concurrent.BlockingQueue<String> records2 = new LinkedBlockingQueue<>();
+            dataServer2 = startUnixDataReceiver(new File(KeployDedupAgent.dataSocketPath), records2);
+
+            assertTrue(sendUnixControl("START ts/test-stuck").startsWith("ACK proto=3"));
+            Object req = RequestGate.enter();
+            probes[4] = true;
+            RequestGate.exit(req);
+            assertTrue(sendUnixControl("END ts/test-stuck").startsWith("ACK proto=3"));
+
+            String rec = nextCoverageRecord(records2);
+            assertEquals("stuck pre-test request past endWaitMillis must still stamp tail:prev",
+                    "{\"id\":\"ts/test-stuck\",\"executedLinesByFile\":{\"com/acme/Shop\":[4]},"
+                            + "\"contaminated\":[\"tail:prev\"]}",
+                    rec);
+        } finally {
+            if (stuckTok != null) {
+                RequestGate.exit(stuckTok);
+            }
+            KeployDedupAgent.stop();
+            if (dataServer2 != null) {
+                dataServer2.close();
+            }
+        }
+
+        // Case 3: Pre-test request that exits within endWaitMillis after handing off untracked
+        // async work must STILL retain prev in LINGERING and stamp tail:prev.
+        File sockDir3 = tmp.newFolder("start-drain-untracked");
+        KeployDedupAgent.controlSocketPath = new File(sockDir3, "ctrl.sock").getAbsolutePath();
+        KeployDedupAgent.dataSocketPath = new File(sockDir3, "data.sock").getAbsolutePath();
+        System.setProperty(ATTACH_PROPERTY, "via-proc");
+        System.setProperty(END_WAIT_PROPERTY, "500");
+
+        org.newsclub.net.unix.AFUNIXServerSocket dataServer3 = null;
+        try {
+            assertTrue(KeployDedupAgent.start());
+            final CountDownLatch entered3 = new CountDownLatch(1);
+            final CountDownLatch release3 = new CountDownLatch(1);
+            Thread untrackedProbe = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    Object tok = RequestGate.enter();
+                    RequestGate.hand(new Executor() {
+                        @Override
+                        public void execute(Runnable command) {
+                            // Unverified custom executor triggers blind untracked async tail.
+                        }
+                    }, new Runnable() {
+                        @Override
+                        public void run() {
+                        }
+                    });
+                    entered3.countDown();
+                    try {
+                        release3.await(5, TimeUnit.SECONDS);
+                        Thread.sleep(40);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        RequestGate.exit(tok);
+                    }
+                }
+            }, "pretest-untracked-unwind");
+            untrackedProbe.start();
+            assertTrue(entered3.await(5, TimeUnit.SECONDS));
+
+            java.util.concurrent.BlockingQueue<String> records3 = new LinkedBlockingQueue<>();
+            dataServer3 = startUnixDataReceiver(new File(KeployDedupAgent.dataSocketPath), records3);
+
+            release3.countDown();
+            assertTrue(sendUnixControl("START ts/test-untracked").startsWith("ACK proto=3"));
+            untrackedProbe.join(5000);
+
+            Object req = RequestGate.enter();
+            probes[5] = true;
+            RequestGate.exit(req);
+            assertTrue(sendUnixControl("END ts/test-untracked").startsWith("ACK proto=3"));
+
+            String rec = nextCoverageRecord(records3);
+            assertEquals("pre-test request with untracked async tail must still stamp tail:prev",
+                    "{\"id\":\"ts/test-untracked\",\"executedLinesByFile\":{\"com/acme/Shop\":[5]},"
+                            + "\"contaminated\":[\"tail:prev\"]}",
+                    rec);
+        } finally {
+            KeployDedupAgent.stop();
+            if (dataServer3 != null) {
+                dataServer3.close();
+            }
+        }
+
+        // Case 4: With KEPLOY_JAVA_END_WAIT_MS=0, START must NOT wait and must stamp tail:prev.
+        File sockDir4 = tmp.newFolder("start-drain-zero");
+        KeployDedupAgent.controlSocketPath = new File(sockDir4, "ctrl.sock").getAbsolutePath();
+        KeployDedupAgent.dataSocketPath = new File(sockDir4, "data.sock").getAbsolutePath();
+        System.setProperty(ATTACH_PROPERTY, "via-proc");
+        System.setProperty(END_WAIT_PROPERTY, "0");
+
+        org.newsclub.net.unix.AFUNIXServerSocket dataServer4 = null;
+        try {
+            assertTrue(KeployDedupAgent.start());
+            final CountDownLatch entered4 = new CountDownLatch(1);
+            final CountDownLatch startDone4 = new CountDownLatch(1);
+            Thread probe4 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    Object tok = RequestGate.enter();
+                    entered4.countDown();
+                    try {
+                        startDone4.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        RequestGate.exit(tok);
+                    }
+                }
+            }, "pretest-nowait");
+            probe4.start();
+            assertTrue(entered4.await(5, TimeUnit.SECONDS));
+
+            java.util.concurrent.BlockingQueue<String> records4 = new LinkedBlockingQueue<>();
+            dataServer4 = startUnixDataReceiver(new File(KeployDedupAgent.dataSocketPath), records4);
+
+            long t0 = System.nanoTime();
+            assertTrue(sendUnixControl("START ts/test-nowait").startsWith("ACK proto=3"));
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            startDone4.countDown();
+            probe4.join(5000);
+            assertTrue("END_WAIT_MS=0 must not block START; took " + elapsedMs + "ms", elapsedMs < 200);
+
+            Object req = RequestGate.enter();
+            probes[6] = true;
+            RequestGate.exit(req);
+            assertTrue(sendUnixControl("END ts/test-nowait").startsWith("ACK proto=3"));
+
+            String rec = nextCoverageRecord(records4);
+            assertEquals("END_WAIT_MS=0 must not drain pre-test request and must stamp tail:prev",
+                    "{\"id\":\"ts/test-nowait\",\"executedLinesByFile\":{\"com/acme/Shop\":[6]},"
+                            + "\"contaminated\":[\"tail:prev\"]}",
+                    rec);
+        } finally {
+            KeployDedupAgent.stop();
+            if (dataServer4 != null) {
+                dataServer4.close();
+            }
+        }
+
+        // Case 5: Unclosed prior test (START ts/test-b without END ts/test-a) must NEVER drain
+        // test-a and must immediately stamp tail:ts/test-a.
+        File sockDir5 = tmp.newFolder("start-drain-unclosed");
+        KeployDedupAgent.controlSocketPath = new File(sockDir5, "ctrl.sock").getAbsolutePath();
+        KeployDedupAgent.dataSocketPath = new File(sockDir5, "data.sock").getAbsolutePath();
+        System.setProperty(ATTACH_PROPERTY, "via-proc");
+        System.setProperty(END_WAIT_PROPERTY, "500");
+
+        org.newsclub.net.unix.AFUNIXServerSocket dataServer5 = null;
+        try {
+            assertTrue(KeployDedupAgent.start());
+            java.util.concurrent.BlockingQueue<String> records5 = new LinkedBlockingQueue<>();
+            dataServer5 = startUnixDataReceiver(new File(KeployDedupAgent.dataSocketPath), records5);
+
+            assertTrue(sendUnixControl("START ts/test-a").startsWith("ACK proto=3"));
+            final CountDownLatch enteredA = new CountDownLatch(1);
+            final CountDownLatch releaseA = new CountDownLatch(1);
+            Thread reqAThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    Object tok = RequestGate.enter();
+                    enteredA.countDown();
+                    try {
+                        releaseA.await(5, TimeUnit.SECONDS);
+                        Thread.sleep(40);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        RequestGate.exit(tok);
+                    }
+                }
+            }, "unclosed-test-a");
+            reqAThread.start();
+            assertTrue(enteredA.await(5, TimeUnit.SECONDS));
+            releaseA.countDown();
+
+            assertTrue(sendUnixControl("START ts/test-b").startsWith("ACK proto=3"));
+            reqAThread.join(5000);
+
+            Object reqB = RequestGate.enter();
+            probes[7] = true;
+            RequestGate.exit(reqB);
+            assertTrue(sendUnixControl("END ts/test-b").startsWith("ACK proto=3"));
+
+            String rec = nextCoverageRecord(records5);
+            assertEquals("unclosed prior test must never be drained and must stamp tail:ts/test-a",
+                    "{\"id\":\"ts/test-b\",\"executedLinesByFile\":{\"com/acme/Shop\":[7]},"
+                            + "\"contaminated\":[\"tail:ts/test-a\"]}",
+                    rec);
+        } finally {
+            KeployDedupAgent.stop();
+            if (dataServer5 != null) {
+                dataServer5.close();
+            }
+        }
+
+        // Case 6: Second request entering during pre-window drain and still running when next
+        // window opens must be caught by afterDrain and stamp tail:prev.
+        File sockDir6 = tmp.newFolder("start-drain-second");
+        KeployDedupAgent.controlSocketPath = new File(sockDir6, "ctrl.sock").getAbsolutePath();
+        KeployDedupAgent.dataSocketPath = new File(sockDir6, "data.sock").getAbsolutePath();
+        System.setProperty(ATTACH_PROPERTY, "via-proc");
+        System.setProperty(END_WAIT_PROPERTY, "500");
+
+        org.newsclub.net.unix.AFUNIXServerSocket dataServer6 = null;
+        final CountDownLatch firstEntered = new CountDownLatch(1);
+        final CountDownLatch secondEntered = new CountDownLatch(1);
+        final CountDownLatch releaseSecond = new CountDownLatch(1);
+        Thread firstThread = null;
+        Thread secondThread = null;
+        try {
+            assertTrue(KeployDedupAgent.start());
+            java.util.concurrent.BlockingQueue<String> records6 = new LinkedBlockingQueue<>();
+            dataServer6 = startUnixDataReceiver(new File(KeployDedupAgent.dataSocketPath), records6);
+
+            firstThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    Object tok = RequestGate.enter();
+                    firstEntered.countDown();
+                    try {
+                        // Wait until secondThread has entered the detached intermediate window, then exit.
+                        secondEntered.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        RequestGate.exit(tok);
+                    }
+                }
+            }, "pretest-first");
+            firstThread.start();
+            assertTrue(firstEntered.await(5, TimeUnit.SECONDS));
+
+            secondThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Thread.sleep(40);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                    Object tok = RequestGate.enter();
+                    secondEntered.countDown();
+                    try {
+                        releaseSecond.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        RequestGate.exit(tok);
+                    }
+                }
+            }, "pretest-second-during-drain");
+            secondThread.start();
+
+            assertTrue(sendUnixControl("START ts/test-second").startsWith("ACK proto=3"));
+            Object req = RequestGate.enter();
+            probes[8] = true;
+            RequestGate.exit(req);
+            assertTrue(sendUnixControl("END ts/test-second").startsWith("ACK proto=3"));
+
+            String rec = nextCoverageRecord(records6);
+            assertEquals("second request entering while draining prev must still stamp tail:prev",
+                    "{\"id\":\"ts/test-second\",\"executedLinesByFile\":{\"com/acme/Shop\":[8]},"
+                            + "\"contaminated\":[\"tail:prev\"]}",
+                    rec);
+        } finally {
+            releaseSecond.countDown();
+            if (firstThread != null) {
+                firstThread.join(5000);
+            }
+            if (secondThread != null) {
+                secondThread.join(5000);
+            }
+            KeployDedupAgent.stop();
+            if (dataServer6 != null) {
+                dataServer6.close();
+            }
+        }
+    }
+
+    @Test(timeout = 60000)
+    public void preWindowDrainWakesEventDrivenAvoidsStarvationBoundsStuckAndRefreshesClock() throws Exception {
+        long savedTailWindow = RequestGate.untrackedTailWindowNanos;
+        try {
+            // 1. Event-driven wake: request exits ~20ms after START under a 2000ms bound;
+            //    START must wake immediately on exit well under the bound.
+            long worstWakeMs = 0L;
+            for (int i = 0; i < 10; i++) {
+                RequestGate.disarm();
+                RequestGate.open();
+                RequestGate.awaitWindow(0L, false);
+                final CountDownLatch entered = new CountDownLatch(1);
+                final CountDownLatch release = new CountDownLatch(1);
+                Thread req = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        Object tok = RequestGate.enter();
+                        entered.countDown();
+                        try {
+                            release.await(10, TimeUnit.SECONDS);
+                            Thread.sleep(20);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        } finally {
+                            RequestGate.exit(tok);
+                        }
+                    }
+                }, "pre-drain-wake-" + i);
+                req.setDaemon(true);
+                req.start();
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                release.countDown();
+                boolean[] waited = {false};
+                long t0 = System.nanoTime();
+                boolean tail = RequestGate.open("ts/wake-" + i, "", TimeUnit.MILLISECONDS.toNanos(2000), waited);
+                long dtMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+                worstWakeMs = Math.max(worstWakeMs, dtMs);
+                assertFalse("drained request must leave no tail", tail);
+                req.join(5000);
+                RequestGate.awaitWindow(0L, false);
+            }
+            assertTrue("event-driven wake must finish well below 2000ms bound; worst=" + worstWakeMs + "ms",
+                    worstWakeMs < 500L);
+
+            // 2. Bound holds for a stuck pre-test request, and the next START does not
+            //    re-pay the drain bound while still stamping tail:prev fail-closed.
+            RequestGate.disarm();
+            RequestGate.open();
+            RequestGate.awaitWindow(0L, false);
+            final CountDownLatch stuckEntered = new CountDownLatch(1);
+            final CountDownLatch stuckRelease = new CountDownLatch(1);
+            Thread stuck = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    Object tok = RequestGate.enter();
+                    stuckEntered.countDown();
+                    try {
+                        stuckRelease.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        RequestGate.exit(tok);
+                    }
+                }
+            }, "pre-drain-stuck");
+            stuck.setDaemon(true);
+            stuck.start();
+            try {
+                assertTrue(stuckEntered.await(5, TimeUnit.SECONDS));
+                long boundMs = 200L;
+                boolean[] waited1 = {false};
+                long t0 = System.nanoTime();
+                boolean tail1 = RequestGate.open("ts/stuck-1", "", TimeUnit.MILLISECONDS.toNanos(boundMs), waited1);
+                long dt1 = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+                assertTrue("first START must wait for stuck unnamed request", waited1[0]);
+                assertTrue("stuck request must stamp tail:prev", tail1);
+                assertTrue("first START must respect bound; took " + dt1 + "ms",
+                        dt1 >= boundMs - 10 && dt1 < boundMs + 300);
+
+                RequestGate.awaitWindow(TimeUnit.MILLISECONDS.toNanos(boundMs), true);
+                boolean[] waited2 = {false};
+                long t1 = System.nanoTime();
+                boolean tail2 = RequestGate.open("ts/stuck-2", "", TimeUnit.MILLISECONDS.toNanos(boundMs), waited2);
+                long dt2 = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t1);
+                assertFalse("second START must not re-drain already-lingering stuck request", waited2[0]);
+                assertTrue("second START must return promptly; took " + dt2 + "ms", dt2 < 100L);
+                assertTrue("still-running stuck request must keep stamping tail:prev", tail2);
+            } finally {
+                stuckRelease.countDown();
+                stuck.join(5000);
+                RequestGate.awaitWindow(0L, false);
+            }
+
+            // 3. No starvation: a continuous stream of overlapping incoming requests
+            //    must NOT extend the drain of the detached pre-test window.
+            RequestGate.disarm();
+            RequestGate.open();
+            RequestGate.awaitWindow(0L, false);
+            final CountDownLatch firstEntered = new CountDownLatch(1);
+            final CountDownLatch firstRelease = new CountDownLatch(1);
+            Thread first = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    Object tok = RequestGate.enter();
+                    firstEntered.countDown();
+                    try {
+                        firstRelease.await(10, TimeUnit.SECONDS);
+                        Thread.sleep(100);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        RequestGate.exit(tok);
+                    }
+                }
+            }, "pre-drain-first");
+            first.setDaemon(true);
+            first.start();
+            assertTrue(firstEntered.await(5, TimeUnit.SECONDS));
+
+            final AtomicBoolean stopStream = new AtomicBoolean(false);
+            Thread stream1 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    while (!stopStream.get()) {
+                        Object tok = RequestGate.enter();
+                        try {
+                            Thread.sleep(10);
+                        } catch (InterruptedException ignored) {
+                            break;
+                        } finally {
+                            RequestGate.exit(tok);
+                        }
+                    }
+                }
+            }, "pre-drain-stream-1");
+            Thread stream2 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Thread.sleep(5);
+                    } catch (InterruptedException ignored) {
+                        return;
+                    }
+                    while (!stopStream.get()) {
+                        Object tok = RequestGate.enter();
+                        try {
+                            Thread.sleep(10);
+                        } catch (InterruptedException ignored) {
+                            break;
+                        } finally {
+                            RequestGate.exit(tok);
+                        }
+                    }
+                }
+            }, "pre-drain-stream-2");
+            stream1.setDaemon(true);
+            stream2.setDaemon(true);
+            stream1.start();
+            stream2.start();
+            try {
+                Thread.sleep(30);
+                firstRelease.countDown();
+                boolean[] waited = {false};
+                long t0 = System.nanoTime();
+                boolean tail = RequestGate.open("ts/stream-1", "", TimeUnit.MILLISECONDS.toNanos(1000), waited);
+                long dt = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+                assertTrue("stream must not starve detached pre-window drain; took " + dt + "ms", dt < 600L);
+                assertTrue("overlapping stream request in flight at open must still stamp tail:prev", tail);
+            } finally {
+                stopStream.set(true);
+                stream1.join(5000);
+                stream2.join(5000);
+                first.join(5000);
+                RequestGate.awaitWindow(0L, false);
+            }
+
+            // 4. Post-drain clock refresh: an expiring untracked tail whose expiry
+            //    elapses *during* the pre-window drain must be retired after the drain.
+            RequestGate.disarm();
+            RequestGate.untrackedTailWindowNanos = TimeUnit.MILLISECONDS.toNanos(80);
+            RequestGate.open("ts/untracked-prev", "");
+            Executor customExec = new Executor() {
+                @Override
+                public void execute(Runnable command) {
+                    command.run();
+                }
+            };
+            Object uTok = RequestGate.enter();
+            try {
+                RequestGate.hand(customExec, new Runnable() {
+                    @Override
+                    public void run() {
+                    }
+                });
+            } finally {
+                RequestGate.exit(uTok);
+            }
+            RequestGate.awaitWindow(TimeUnit.MILLISECONDS.toNanos(200), true);
+            // Consume the one-time report of the blind untracked tail so only its
+            // expiry window keeps it lingering.
+            assertTrue("first window after untracked async must see tail",
+                    RequestGate.open("ts/consume-once", "", 0L, null));
+            RequestGate.awaitWindow(TimeUnit.MILLISECONDS.toNanos(200), true);
+
+            // Start an unnamed pre-test request that exits after ~130ms (> 80ms tail window).
+            final CountDownLatch refreshEntered = new CountDownLatch(1);
+            final CountDownLatch refreshRelease = new CountDownLatch(1);
+            Thread refreshReq = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    Object tok = RequestGate.enter();
+                    refreshEntered.countDown();
+                    try {
+                        refreshRelease.await(5, TimeUnit.SECONDS);
+                        Thread.sleep(130);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        RequestGate.exit(tok);
+                    }
+                }
+            }, "pre-drain-refresh-now");
+            refreshReq.setDaemon(true);
+            refreshReq.start();
+            assertTrue(refreshEntered.await(5, TimeUnit.SECONDS));
+            refreshRelease.countDown();
+
+            boolean[] waitedRefresh = {false};
+            boolean tailAfterRefresh = RequestGate.open(
+                    "ts/after-expiry", "", TimeUnit.MILLISECONDS.toNanos(1000), waitedRefresh);
+            refreshReq.join(5000);
+            assertTrue("pre-window drain must have waited", waitedRefresh[0]);
+            assertFalse("lingering untracked tail expired during drain must be cleared using refreshed clock",
+                    tailAfterRefresh);
+            RequestGate.awaitWindow(0L, false);
+        } finally {
+            RequestGate.untrackedTailWindowNanos = savedTailWindow;
+            RequestGate.disarm();
+        }
+    }
+
+    @Test(timeout = 60000)
+    public void unarmedPreTestRequestDrainsEventDrivenAndKeepsFailClosedOnTimeout() throws Exception {
+        try {
+            // 1. Unwinding unarmed request drains event-driven before open() returns,
+            //    well below the 2000ms bound, leaving UNARMED_IN_FLIGHT == 0.
+            //    When armed-mid-flight was already consumed (e.g. a first START saw
+            //    pre-arming activity and an unarmed probe finishes unwinding just as
+            //    the next START arrives), the drained window opens cleanly.
+            RequestGate.disarm();
+            final CountDownLatch entered = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            Thread unarmedReq = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    Object tok = RequestGate.enter();
+                    assertTrue(RequestGate.isUnarmedToken(tok));
+                    entered.countDown();
+                    try {
+                        release.await(10, TimeUnit.SECONDS);
+                        Thread.sleep(25);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        RequestGate.exit(tok);
+                    }
+                }
+            }, "unarmed-drain-wake");
+            unarmedReq.setDaemon(true);
+            unarmedReq.start();
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+
+            // Simulate first window opening with 0 drain (consuming one-time
+            // armed-mid-flight while unarmedReq is still unwinding).
+            assertTrue("first window while unarmed request is in flight must stamp armed-mid-flight",
+                    RequestGate.open("ts/unarmed-1", "", 0L, null));
+            RequestGate.awaitWindow(0L, false);
+
+            // Now release the unwinding unarmed request and open the next window with
+            // a 2000ms drain bound: open() must wake immediately on exitUnarmed() and
+            // open clean (no armed-mid-flight).
+            release.countDown();
+            boolean[] waited = {false};
+            long t0 = System.nanoTime();
+            boolean tail = RequestGate.open("ts/unarmed-2", "", TimeUnit.MILLISECONDS.toNanos(2000), waited);
+            long dtMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            unarmedReq.join(5000);
+            assertTrue("open() must wait for unwinding unarmed request", waited[0]);
+            assertEquals("unarmed request must finish before open() returns", 0L, RequestGate.unarmedInFlight());
+            assertTrue("unarmed drain must wake event-driven well below 2000ms bound; took " + dtMs + "ms",
+                    dtMs < 500L);
+            assertFalse("drained unarmed request must leave post-one-time window clean", tail);
+            RequestGate.awaitWindow(0L, false);
+
+            // 2. Unarmed request unwinding at the very first START drains before probe
+            //    clearing (so its post-response work finishes before open() returns),
+            //    preserves the one-time armed-mid-flight on test-1, and leaves test-2 clean.
+            RequestGate.disarm();
+            final CountDownLatch firstUnarmedEntered = new CountDownLatch(1);
+            final CountDownLatch firstUnarmedRelease = new CountDownLatch(1);
+            final AtomicBoolean unarmedWorkFinished = new AtomicBoolean(false);
+            Thread firstUnarmed = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    Object tok = RequestGate.enter();
+                    firstUnarmedEntered.countDown();
+                    try {
+                        firstUnarmedRelease.await(10, TimeUnit.SECONDS);
+                        Thread.sleep(30);
+                        unarmedWorkFinished.set(true);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        RequestGate.exit(tok);
+                    }
+                }
+            }, "unarmed-first-start");
+            firstUnarmed.setDaemon(true);
+            firstUnarmed.start();
+            assertTrue(firstUnarmedEntered.await(5, TimeUnit.SECONDS));
+            firstUnarmedRelease.countDown();
+
+            boolean[] waitedFirst = {false};
+            long tFirst = System.nanoTime();
+            boolean tailFirst = RequestGate.open("ts/first-after-unarmed", "",
+                    TimeUnit.MILLISECONDS.toNanos(2000), waitedFirst);
+            long dtFirst = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tFirst);
+            firstUnarmed.join(5000);
+            assertTrue("first START must wait for unwinding unarmed request", waitedFirst[0]);
+            assertTrue("unarmed request post-response work must finish before open() returns",
+                    unarmedWorkFinished.get());
+            assertTrue("unarmed drain must wake promptly; took " + dtFirst + "ms", dtFirst < 500L);
+            assertTrue("first armed window after unarmed traffic keeps one-time armed-mid-flight", tailFirst);
+            RequestGate.awaitWindow(0L, false);
+            assertFalse("second armed window after drained unarmed request must be clean",
+                    RequestGate.open("ts/second-after-unarmed", "", TimeUnit.MILLISECONDS.toNanos(2000), null));
+            RequestGate.awaitWindow(0L, false);
+
+            // 3. Stuck unarmed request past the bound respects the bound, keeps stamping
+            //    armed-mid-flight fail-closed, and does not make the next START wait again.
+            RequestGate.disarm();
+            final CountDownLatch stuckEntered = new CountDownLatch(1);
+            final CountDownLatch stuckRelease = new CountDownLatch(1);
+            Thread stuckUnarmed = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    Object tok = RequestGate.enter();
+                    stuckEntered.countDown();
+                    try {
+                        stuckRelease.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        RequestGate.exit(tok);
+                    }
+                }
+            }, "unarmed-stuck");
+            stuckUnarmed.setDaemon(true);
+            stuckUnarmed.start();
+            try {
+                assertTrue(stuckEntered.await(5, TimeUnit.SECONDS));
+                long boundMs = 150L;
+                boolean[] waitedStuck1 = {false};
+                long ts1 = System.nanoTime();
+                boolean tailStuck1 = RequestGate.open("ts/unarmed-stuck-1", "",
+                        TimeUnit.MILLISECONDS.toNanos(boundMs), waitedStuck1);
+                long dts1 = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - ts1);
+                assertTrue("first START must wait up to bound for stuck unarmed request", waitedStuck1[0]);
+                assertTrue("stuck unarmed request must stamp armed-mid-flight", tailStuck1);
+                assertTrue("bound must hold; took " + dts1 + "ms", dts1 >= boundMs - 10 && dts1 < boundMs + 300);
+                RequestGate.awaitWindow(0L, false);
+
+                boolean[] waitedStuck2 = {false};
+                long ts2 = System.nanoTime();
+                boolean tailStuck2 = RequestGate.open("ts/unarmed-stuck-2", "",
+                        TimeUnit.MILLISECONDS.toNanos(boundMs), waitedStuck2);
+                long dts2 = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - ts2);
+                assertFalse("second START must not re-pay bound for same stuck unarmed request", waitedStuck2[0]);
+                assertTrue("second START must return promptly; took " + dts2 + "ms", dts2 < 100L);
+                assertTrue("still-running stuck unarmed request must keep stamping armed-mid-flight", tailStuck2);
+            } finally {
+                stuckRelease.countDown();
+                stuckUnarmed.join(5000);
+                RequestGate.awaitWindow(0L, false);
+            }
+        } finally {
+            RequestGate.disarm();
+        }
+    }
+
+    @Test(timeout = 60000)
     public void withoutViaProcAttachUnixBindRemainsUnarmedAndPreservesArmedMidFlight() throws Exception {
         byte[] shopBytes = new byte[] {31, 32, 33};
         File classesDir = tmp.newFolder("unarmed-classes");
