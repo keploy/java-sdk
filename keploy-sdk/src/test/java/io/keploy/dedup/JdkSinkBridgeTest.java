@@ -9,8 +9,13 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import io.keploy.dedup.bootstrap.KeploySinkBridge;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
@@ -23,6 +28,8 @@ import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
+import org.springframework.core.task.TaskDecorator;
+import org.springframework.core.task.support.TaskExecutorAdapter;
 
 /**
  * Unit tests for {@link KeploySinkBridge} re-entrancy / agent-internal guards
@@ -229,6 +236,9 @@ public class JdkSinkBridgeTest {
             String[] expectedThreadCallers = {
                 "com.zaxxer.hikari.pool.HikariPool",
                 "com.mysql.cj.jdbc.AbandonedConnectionCleanupThread",
+                "org.postgresql.util.LazyCleaner",
+                "org.postgresql.util.LazyCleanerImpl",
+                "org.postgresql.util.SharedTimer",
                 "org.h2.util.MathUtils",
                 "org.springframework.boot.autoconfigure.BackgroundPreinitializer",
                 "org.springframework.boot.autoconfigure.condition.OnClassCondition$ThreadedOutcomesResolver",
@@ -2446,6 +2456,930 @@ public class JdkSinkBridgeTest {
         mv.visitVarInsn(Opcodes.ALOAD, 1);
         mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Thread", "start", "()V", false);
         mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    @Test
+    public void pgjdbcLazyCleanerSharedTimerAndPgConnectionFollowFailClosedAllowlist() throws Exception {
+        ExecutorService plain = Executors.newSingleThreadExecutor();
+        Thread plainThread = new Thread(() -> { });
+        Runnable plainTask = () -> { };
+        String[] callerOut = new String[1];
+        boolean savedLatch = KeployDedupAgent.observedPreCapturedUntrackedExecutor.get();
+        java.util.Set<String> savedUnhooked = ServerEntries.snapshotUnhookedAsyncDispatchers();
+        try {
+            // LazyCleaner, LazyCleanerImpl, and SharedTimer are allowed at thread-start, never at TPE/STPE/Timer.
+            for (String cls : new String[] {
+                "org.postgresql.util.LazyCleaner",
+                "org.postgresql.util.LazyCleanerImpl",
+                "org.postgresql.util.SharedTimer",
+            }) {
+                assertTrue(cls + " must be allowed at thread-start",
+                        SinkAllowlist.isAllowlistedThreadStart(plainThread, cls, callerOut));
+                assertFalse(cls + " must NOT be allowed at TPE",
+                        SinkAllowlist.isAllowlistedTpeExecute(plain, plainTask, cls, callerOut));
+                assertFalse(cls + " must NOT be allowed at Timer",
+                        SinkAllowlist.isAllowlistedTimerSched(new Object(), plainTask, cls, callerOut));
+            }
+            // pgjdbc 42.7.15+ LazyCleanerImpl (JDK 8 root) uses ForkJoinPool.commonPool().execute;
+            // only commonPool is allowed, never a custom ForkJoinPool or another caller.
+            // Both fjp-submit AND ForkJoinWorkerThread thread-start (including worker creation
+            // via ForkJoinPool$WorkQueue on JDK 11+ shaded/non-MRJAR apps) must follow the same
+            // fail-closed boundary.
+            ForkJoinPool customFjp = new ForkJoinPool(1);
+            try {
+                assertTrue("LazyCleanerImpl on ForkJoinPool.commonPool must be allowed",
+                        SinkAllowlist.isAllowlistedFjpSubmit(ForkJoinPool.commonPool(), plainTask,
+                                "org.postgresql.util.LazyCleanerImpl", callerOut));
+                assertFalse("LazyCleanerImpl on custom ForkJoinPool must fail closed",
+                        SinkAllowlist.isAllowlistedFjpSubmit(customFjp, plainTask,
+                                "org.postgresql.util.LazyCleanerImpl", callerOut));
+                assertFalse("LazyCleaner on ForkJoinPool.commonPool must fail closed",
+                        SinkAllowlist.isAllowlistedFjpSubmit(ForkJoinPool.commonPool(), plainTask,
+                                "org.postgresql.util.LazyCleaner", callerOut));
+
+                java.util.concurrent.ForkJoinWorkerThread commonWorker =
+                        ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(ForkJoinPool.commonPool());
+                java.util.concurrent.ForkJoinWorkerThread customWorker =
+                        ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(customFjp);
+                assertTrue("LazyCleanerImpl ForkJoinWorkerThread on commonPool must be allowed",
+                        SinkAllowlist.isAllowlistedThreadStart(commonWorker,
+                                "org.postgresql.util.LazyCleanerImpl", callerOut));
+                assertFalse("LazyCleaner ForkJoinWorkerThread on commonPool must fail closed",
+                        SinkAllowlist.isAllowlistedThreadStart(commonWorker,
+                                "org.postgresql.util.LazyCleaner", callerOut));
+                assertFalse("arbitrary caller ForkJoinWorkerThread on commonPool must fail closed",
+                        SinkAllowlist.isAllowlistedThreadStart(commonWorker,
+                                "com.example.App", callerOut));
+                assertFalse("LazyCleanerImpl ForkJoinWorkerThread on custom ForkJoinPool must fail closed",
+                        SinkAllowlist.isAllowlistedThreadStart(customWorker,
+                                "org.postgresql.util.LazyCleanerImpl", callerOut));
+                assertTrue("ForkJoinPool$WorkQueue must be skipped as internal FJP frame",
+                        SinkAllowlist.isSkippedCallerFrame("java.util.concurrent.ForkJoinPool$WorkQueue", false, null));
+                assertFalse("unallowlisted caller must not be skipped",
+                        SinkAllowlist.isSkippedCallerFrame("com.example.App", false, null));
+            } finally {
+                customFjp.shutdownNow();
+            }
+
+            // scanRemainingDispatchPrimitives must fail closed on corrupt bytecode (never swallow Throwable).
+            boolean savedAsyncFailed = ServerEntries.hadAsyncHookFailure();
+            java.util.Set<String> savedAsyncUnhooked = ServerEntries.snapshotUnhookedAsyncDispatchers();
+            try {
+                ServerEntries.setHookStatusForTests(false, false, false, false, false);
+                ServerEntries.scanRemainingDispatchPrimitives("com/example/CorruptDispatch", new byte[32]);
+                assertTrue("corrupt bytecode scan must set hadAsyncHookFailure",
+                        ServerEntries.hadAsyncHookFailure());
+                assertTrue("corrupt bytecode scan must record unhooked async dispatcher",
+                        ServerEntries.hasUnhookedAsyncDispatcher());
+            } finally {
+                ServerEntries.setHookStatusForTests(false, false, false, false, savedAsyncFailed);
+                ServerEntries.restoreUnhookedAsyncDispatchers(savedAsyncUnhooked);
+            }
+
+            // PgConnection Timer.schedule is allowed ONLY for pgjdbc's internal StatementCancelTimerTask.
+            assertFalse("PgConnection with arbitrary TimerTask must fail closed",
+                    SinkAllowlist.isAllowlistedTimerSched(new Object(), plainTask,
+                            "org.postgresql.jdbc.PgConnection", callerOut));
+            assertFalse("PgConnection must NOT be allowed at thread-start",
+                    SinkAllowlist.isAllowlistedThreadStart(plainThread,
+                            "org.postgresql.jdbc.PgConnection", callerOut));
+
+            final byte[] cancelTaskBytes = generateSimpleClass("org/postgresql/jdbc/StatementCancelTimerTask");
+            ClassLoader taskLoader = new ClassLoader(JdkSinkBridgeTest.class.getClassLoader()) {
+                @Override
+                protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                    if ("org.postgresql.jdbc.StatementCancelTimerTask".equals(name)) {
+                        Class<?> c = findLoadedClass(name);
+                        if (c == null) {
+                            c = defineClass(name, cancelTaskBytes, 0, cancelTaskBytes.length);
+                        }
+                        if (resolve) {
+                            resolveClass(c);
+                        }
+                        return c;
+                    }
+                    return super.loadClass(name, resolve);
+                }
+            };
+            Class<?> cancelTaskClass = taskLoader.loadClass("org.postgresql.jdbc.StatementCancelTimerTask");
+            Object cancelTask = cancelTaskClass.getDeclaredConstructor().newInstance();
+            assertTrue("PgConnection with StatementCancelTimerTask must be allowed at Timer",
+                    SinkAllowlist.isAllowlistedTimerSched(new Object(), cancelTask,
+                            "org.postgresql.jdbc.PgConnection", callerOut));
+            assertFalse("non-PgConnection caller with StatementCancelTimerTask must fail closed",
+                    SinkAllowlist.isAllowlistedTimerSched(new Object(), cancelTask,
+                            "com.example.AppService", callerOut));
+
+            // Load-time audit: LazyCleaner stays clean; PgConnection stays clean on load and latches on abort().
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(java.util.Collections.<String>emptySet());
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries entries = new ServerEntries(true);
+
+            byte[] lazyBytes = generateClassReferencingExecutorAndThreadStart("org/postgresql/util/LazyCleaner");
+            entries.transform(JdkSinkBridgeTest.class.getClassLoader(), "org/postgresql/util/LazyCleaner", null,
+                    JdkSinkBridgeTest.class.getProtectionDomain(), lazyBytes);
+            assertFalse("LazyCleaner load must NOT record unhooked async dispatcher",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+
+            byte[] lazyImplBytes = generateClassReferencingExecutorAndThreadStart("org/postgresql/util/LazyCleanerImpl");
+            entries.transform(JdkSinkBridgeTest.class.getClassLoader(), "org/postgresql/util/LazyCleanerImpl", null,
+                    JdkSinkBridgeTest.class.getProtectionDomain(), lazyImplBytes);
+            assertFalse("LazyCleanerImpl load must NOT record unhooked async dispatcher",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+
+            byte[] pgConnBytes = generateSyntheticPgConnection();
+            final byte[] hookedPgConn = entries.transform(JdkSinkBridgeTest.class.getClassLoader(),
+                    "org/postgresql/jdbc/PgConnection", null,
+                    JdkSinkBridgeTest.class.getProtectionDomain(), pgConnBytes);
+            assertNotNull("LATCH_ON_CALL must instrument PgConnection.abort", hookedPgConn);
+            assertFalse("PgConnection load alone must NOT record unhooked async dispatcher",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+            assertFalse("PgConnection load alone must NOT latch asyncExecutors=false",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+            ClassLoader connLoader = new ClassLoader(JdkSinkBridgeTest.class.getClassLoader()) {
+                @Override
+                protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                    if ("org.postgresql.jdbc.PgConnection".equals(name)) {
+                        Class<?> c = findLoadedClass(name);
+                        if (c == null) {
+                            c = defineClass(name, hookedPgConn, 0, hookedPgConn.length);
+                        }
+                        if (resolve) {
+                            resolveClass(c);
+                        }
+                        return c;
+                    }
+                    return super.loadClass(name, resolve);
+                }
+            };
+            Class<?> pgConnClass = connLoader.loadClass("org.postgresql.jdbc.PgConnection");
+            Object pgConn = pgConnClass.getDeclaredConstructor().newInstance();
+            // Synchronous 0-arg abort() does not take an Executor and must NOT latch.
+            RequestGate.open("pgconn-sync-abort", null);
+            Object syncTok = RequestGate.enter();
+            try {
+                pgConnClass.getMethod("abort").invoke(pgConn);
+            } finally {
+                RequestGate.exit(syncTok);
+            }
+            assertFalse("synchronous 0-arg PgConnection.abort() must NOT latch asyncExecutors=false",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+            RequestGate.WindowOutcome syncOutcome = RequestGate.awaitWindow(
+                    TimeUnit.MILLISECONDS.toNanos(1000), true);
+            assertTrue("synchronous 0-arg PgConnection.abort() must NOT contaminate window",
+                    syncOutcome.contaminations.isEmpty());
+
+            RequestGate.open("pgconn-abort", null);
+            Object tok = RequestGate.enter();
+            try {
+                pgConnClass.getMethod("abort", Executor.class).invoke(pgConn, (Executor) Runnable::run);
+            } finally {
+                RequestGate.exit(tok);
+            }
+            assertTrue("calling PgConnection.abort(Executor) must latch asyncExecutors=false",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+            RequestGate.WindowOutcome outcome = RequestGate.awaitWindow(
+                    TimeUnit.MILLISECONDS.toNanos(1000), true);
+            assertFalse("calling PgConnection.abort(Executor) in-window must contaminate window",
+                    outcome.contaminations.isEmpty());
+        } finally {
+            plain.shutdownNow();
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(savedUnhooked);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(savedLatch);
+            RequestGate.disarm();
+        }
+    }
+
+    @Test
+    public void springFutureUtilsRewritesCompleteAsyncAndKeepsAsyncExecutorsTrue() throws Exception {
+        boolean savedLatch = KeployDedupAgent.observedPreCapturedUntrackedExecutor.get();
+        java.util.Set<String> savedUnhooked = ServerEntries.snapshotUnhookedAsyncDispatchers();
+        try {
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(java.util.Collections.<String>emptySet());
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries entries = new ServerEntries(true);
+
+            byte[] fuBytes = generateSyntheticFutureUtils(false);
+            byte[] rewritten = entries.transform(JdkSinkBridgeTest.class.getClassLoader(),
+                    "org/springframework/util/concurrent/FutureUtils", null,
+                    JdkSinkBridgeTest.class.getProtectionDomain(), fuBytes);
+            assertNotNull("FutureUtils must be rewritten by ServerEntries", rewritten);
+            assertFalse("rewritten FutureUtils must NOT record unhooked async dispatcher",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+            assertFalse("rewritten FutureUtils must NOT latch asyncExecutors=false",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+            // Verify bytecode rewrote CompletableFuture.completeAsync to RequestGate.completeAsync.
+            final boolean[] sawGateCompleteAsync = {false};
+            final boolean[] sawRawCompleteAsync = {false};
+            new org.objectweb.asm.ClassReader(rewritten).accept(new org.objectweb.asm.ClassVisitor(Opcodes.ASM9) {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                    return new MethodVisitor(Opcodes.ASM9) {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String mname, String mdesc, boolean itf) {
+                            if ("completeAsync".equals(mname)) {
+                                if ("io/keploy/dedup/RequestGate".equals(owner)) {
+                                    sawGateCompleteAsync[0] = true;
+                                } else if ("java/util/concurrent/CompletableFuture".equals(owner)) {
+                                    sawRawCompleteAsync[0] = true;
+                                }
+                            }
+                        }
+                    };
+                }
+            }, 0);
+            assertTrue("FutureUtils must call RequestGate.completeAsync", sawGateCompleteAsync[0]);
+            assertFalse("FutureUtils must have no raw CompletableFuture.completeAsync left", sawRawCompleteAsync[0]);
+
+            // Double-transforming already-rewritten FutureUtils bytes must be a no-op
+            // (no false-positive latch).
+            byte[] secondPass = entries.transform(JdkSinkBridgeTest.class.getClassLoader(),
+                    "org/springframework/util/concurrent/FutureUtils", null,
+                    JdkSinkBridgeTest.class.getProtectionDomain(), rewritten);
+            assertNull("already-rewritten FutureUtils should return null on second transform", secondPass);
+            assertFalse("already-rewritten FutureUtils must NOT record unhooked async dispatcher",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+
+            // Retransformation (non-null classBeingRedefined -> changedAgain) must re-rewrite
+            // fresh bytecode cleanly and keep asyncExecutors=true.
+            byte[] retransformed = entries.transform(JdkSinkBridgeTest.class.getClassLoader(),
+                    "org/springframework/util/concurrent/FutureUtils", Object.class,
+                    JdkSinkBridgeTest.class.getProtectionDomain(), fuBytes);
+            assertNotNull("retransformed FutureUtils must be rewritten again", retransformed);
+            assertFalse("retransformed clean FutureUtils must NOT record unhooked async dispatcher",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+
+            // Negative fail-closed row: if a future Spring version ever adds an unrewritten
+            // ForkJoinTask.fork inside FutureUtils, scanRemainingDispatchPrimitives still
+            // latches asyncExecutors=false (both on initial load and retransformation).
+            ServerEntries.restoreUnhookedAsyncDispatchers(java.util.Collections.<String>emptySet());
+            byte[] badFuBytes = generateSyntheticFutureUtils(true);
+            entries.transform(JdkSinkBridgeTest.class.getClassLoader(),
+                    "org/springframework/util/concurrent/FutureUtils", null,
+                    JdkSinkBridgeTest.class.getProtectionDomain(), badFuBytes);
+            assertTrue("FutureUtils with unrewritten ForkJoinTask.fork must fail closed",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+
+            ServerEntries.restoreUnhookedAsyncDispatchers(java.util.Collections.<String>emptySet());
+            entries.transform(JdkSinkBridgeTest.class.getClassLoader(),
+                    "org/springframework/util/concurrent/FutureUtils", Object.class,
+                    JdkSinkBridgeTest.class.getProtectionDomain(), badFuBytes);
+            assertTrue("retransformed FutureUtils with ForkJoinTask.fork must fail closed",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+
+            // Negative fail-closed row: FutureUtils without a rewritable completeAsync call site
+            // (e.g. a future Spring implementation delegating via ForkJoinPool.invoke) must record
+            // an unhooked async dispatcher on BOTH initial load and retransformation.
+            byte[] noCaWithFjpInvoke = generateSyntheticFutureUtilsNoCompleteAsync(true, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(java.util.Collections.<String>emptySet());
+            assertNull("FutureUtils without completeAsync should not rewrite on first load",
+                    entries.transform(JdkSinkBridgeTest.class.getClassLoader(),
+                            "org/springframework/util/concurrent/FutureUtils", null,
+                            JdkSinkBridgeTest.class.getProtectionDomain(), noCaWithFjpInvoke));
+            assertTrue("FutureUtils without completeAsync must fail closed on first load",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+
+            ServerEntries.restoreUnhookedAsyncDispatchers(java.util.Collections.<String>emptySet());
+            assertNull("FutureUtils without completeAsync should not rewrite on retransform",
+                    entries.transform(JdkSinkBridgeTest.class.getClassLoader(),
+                            "org/springframework/util/concurrent/FutureUtils", Object.class,
+                            JdkSinkBridgeTest.class.getProtectionDomain(), noCaWithFjpInvoke));
+            assertTrue("FutureUtils without completeAsync must fail closed on retransform",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+
+            // Negative fail-closed row: carriesFutureUtilsRewrite must require RequestGate.completeAsync
+            // specifically, not any unrelated RequestGate INVOKESTATIC call.
+            byte[] unrelatedGateCall = generateSyntheticFutureUtilsNoCompleteAsync(false, true);
+            ServerEntries.restoreUnhookedAsyncDispatchers(java.util.Collections.<String>emptySet());
+            assertNull("FutureUtils with unrelated RequestGate call must not look rewritten",
+                    entries.transform(JdkSinkBridgeTest.class.getClassLoader(),
+                            "org/springframework/util/concurrent/FutureUtils", null,
+                            JdkSinkBridgeTest.class.getProtectionDomain(), unrelatedGateCall));
+            assertTrue("FutureUtils with unrelated RequestGate call must record unhooked dispatcher",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+
+            // Negative fail-closed row: retransformation and initial load with already-rewritten
+            // FutureUtils bytes plus an unrewritten ForkJoinPool.invoke primitive must still run
+            // scanRemainingDispatchPrimitives and fail closed.
+            byte[] rewrittenWithInvoke = generateSyntheticAlreadyRewrittenFutureUtilsWithFjpInvoke();
+            ServerEntries.restoreUnhookedAsyncDispatchers(java.util.Collections.<String>emptySet());
+            assertNull("already-rewritten FutureUtils with extra invoke returns null on first load",
+                    entries.transform(JdkSinkBridgeTest.class.getClassLoader(),
+                            "org/springframework/util/concurrent/FutureUtils", null,
+                            JdkSinkBridgeTest.class.getProtectionDomain(), rewrittenWithInvoke));
+            assertTrue("already-rewritten FutureUtils with extra invoke must fail closed on first load",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+
+            ServerEntries.restoreUnhookedAsyncDispatchers(java.util.Collections.<String>emptySet());
+            assertNull("already-rewritten FutureUtils with extra invoke returns null on retransform",
+                    entries.transform(JdkSinkBridgeTest.class.getClassLoader(),
+                            "org/springframework/util/concurrent/FutureUtils", Object.class,
+                            JdkSinkBridgeTest.class.getProtectionDomain(), rewrittenWithInvoke));
+            assertTrue("already-rewritten FutureUtils with extra invoke must fail closed on retransform",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+
+            // Negative fail-closed row: if wrapExecutorCalls throws on retransformation of
+            // FutureUtils (e.g. malformed bytecode), changedAgain must latch asyncHookFailed
+            // and record the unhooked dispatcher.
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(java.util.Collections.<String>emptySet());
+            assertNull("corrupt FutureUtils bytes on retransform should return null",
+                    entries.transform(JdkSinkBridgeTest.class.getClassLoader(),
+                            "org/springframework/util/concurrent/FutureUtils", Object.class,
+                            JdkSinkBridgeTest.class.getProtectionDomain(), new byte[] {0x00, 0x01, 0x02}));
+            assertTrue("throw during FutureUtils retransform must set hadAsyncHookFailure",
+                    ServerEntries.hadAsyncHookFailure());
+            assertTrue("throw during FutureUtils retransform must record unhooked dispatcher",
+                    ServerEntries.hasUnhookedAsyncDispatcher());
+        } finally {
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(savedUnhooked);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(savedLatch);
+            RequestGate.disarm();
+        }
+    }
+
+    @Test
+    public void springTaskExecutorAdapterIsHookedVerifiedInOrderedPoolsAndExemptAsMethodRef() throws Exception {
+        boolean savedLatch = KeployDedupAgent.observedPreCapturedUntrackedExecutor.get();
+        java.util.Set<String> savedUnhooked = ServerEntries.snapshotUnhookedAsyncDispatchers();
+        ExecutorService safePool = new java.util.concurrent.ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.MILLISECONDS, new java.util.concurrent.LinkedBlockingQueue<>());
+        ExecutorService orderedPool = new java.util.concurrent.ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.MILLISECONDS, new java.util.concurrent.PriorityBlockingQueue<>());
+        final String adapterInternal = "org/springframework/core/task/support/TaskExecutorAdapter";
+        final String adapterBinary = "org.springframework.core.task.support.TaskExecutorAdapter";
+        try {
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(java.util.Collections.<String>emptySet());
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.unmarkSpringExecutorHookedForTests(adapterBinary);
+
+            ServerEntries entries = new ServerEntries(true);
+            byte[] rawAdapter = generateSyntheticTaskExecutorAdapter(adapterInternal, false);
+            final byte[] hookedAdapter = entries.transform(JdkSinkBridgeTest.class.getClassLoader(),
+                    adapterInternal, null, JdkSinkBridgeTest.class.getProtectionDomain(), rawAdapter);
+            assertNotNull("ServerEntries.addAsync must instrument TaskExecutorAdapter", hookedAdapter);
+            assertTrue("ServerEntries must record TaskExecutorAdapter as hooked",
+                    ServerEntries.isSpringExecutorHooked(adapterBinary));
+
+            // Verify hooked bytecode carries ASYNC_RENAMED execute and submit.
+            final java.util.Set<String> methods = new java.util.HashSet<>();
+            new org.objectweb.asm.ClassReader(hookedAdapter).accept(new org.objectweb.asm.ClassVisitor(Opcodes.ASM9) {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                    methods.add(name);
+                    return null;
+                }
+            }, 0);
+            assertTrue("hooked TaskExecutorAdapter must wrap execute",
+                    methods.contains(ServerEntries.ASYNC_RENAMED + "execute"));
+            assertTrue("hooked TaskExecutorAdapter must wrap submit",
+                    methods.contains(ServerEntries.ASYNC_RENAMED + "submit"));
+
+            final byte[] subAdapter = generateSyntheticTaskExecutorAdapter(
+                    "com/example/CustomTaskExecutorAdapter", true);
+            ClassLoader cl = new ClassLoader(JdkSinkBridgeTest.class.getClassLoader()) {
+                @Override
+                protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                    byte[] bytes = null;
+                    if (adapterBinary.equals(name)) {
+                        bytes = hookedAdapter;
+                    } else if ("com.example.CustomTaskExecutorAdapter".equals(name)) {
+                        bytes = subAdapter;
+                    }
+                    if (bytes != null) {
+                        Class<?> c = findLoadedClass(name);
+                        if (c == null) {
+                            c = defineClass(name, bytes, 0, bytes.length);
+                        }
+                        if (resolve) {
+                            resolveClass(c);
+                        }
+                        return c;
+                    }
+                    return super.loadClass(name, resolve);
+                }
+            };
+            Class<?> adapterCls = cl.loadClass(adapterBinary);
+            Class<?> subCls = cl.loadClass("com.example.CustomTaskExecutorAdapter");
+            Object safeAdapter = adapterCls.getConstructor(Executor.class).newInstance(safePool);
+            Object orderedAdapter = adapterCls.getConstructor(Executor.class).newInstance(orderedPool);
+            Object overridingAdapter = subCls.getConstructor(Executor.class).newInstance(safePool);
+
+            assertTrue("OrderedPools.isHookedAndVerifiedSpringExecutor must accept safe TaskExecutorAdapter",
+                    OrderedPools.isHookedAndVerifiedSpringExecutor(safeAdapter));
+            assertTrue("OrderedPools.isHookedSpringExecutorOrPendingInit must accept safe TaskExecutorAdapter",
+                    OrderedPools.isHookedSpringExecutorOrPendingInit(safeAdapter));
+            assertFalse("TaskExecutorAdapter wrapping PriorityBlockingQueue pool must fail closed",
+                    OrderedPools.isHookedAndVerifiedSpringExecutor(orderedAdapter));
+            assertFalse("TaskExecutorAdapter wrapping PriorityBlockingQueue pool must fail closed (orPendingInit)",
+                    OrderedPools.isHookedSpringExecutorOrPendingInit(orderedAdapter));
+            assertFalse("TaskExecutorAdapter subclass overriding execute must fail closed",
+                    OrderedPools.isHookedAndVerifiedSpringExecutor(overridingAdapter));
+            assertFalse("TaskExecutorAdapter subclass overriding execute must fail closed (orPendingInit)",
+                    OrderedPools.isHookedSpringExecutorOrPendingInit(overridingAdapter));
+
+            // SimpleApplicationEventMulticaster.setTaskExecutor(safeAdapter) must keep asyncExecutors=true.
+            RequestGate.noteSpringMulticasterTaskExecutor(safeAdapter);
+            assertFalse("multicaster with safe TaskExecutorAdapter must NOT latch asyncExecutors=false",
+                    KeployDedupAgent.observedPreCapturedUntrackedExecutor.get());
+
+            // Method reference TaskExecutorAdapter::execute must be recognized as a hooked Spring owner
+            // (not rewritten by wrapExecutorCalls), whereas a custom Executor::execute IS rewritten.
+            byte[] springRefBytes = generateExecutorMethodRefClass("com/example/SpringAdapterRef", adapterInternal);
+            assertNull("TaskExecutorAdapter::execute method reference must not be re-wrapped",
+                    ServerEntries.wrapExecutorCalls(springRefBytes));
+            byte[] customRefBytes = generateExecutorMethodRefClass("com/example/CustomExecRef",
+                    "com/example/CustomExec");
+            assertNotNull("non-Spring Executor::execute method reference must be wrapped",
+                    ServerEntries.wrapExecutorCalls(customRefBytes));
+        } finally {
+            safePool.shutdownNow();
+            orderedPool.shutdownNow();
+            ServerEntries.unmarkSpringExecutorHookedForTests(adapterBinary);
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(savedUnhooked);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(savedLatch);
+            RequestGate.disarm();
+        }
+    }
+
+    public static final class TenantRunnable implements Runnable {
+        public final String tenant;
+        public final CountDownLatch ran = new CountDownLatch(1);
+
+        public TenantRunnable(String tenant) {
+            this.tenant = tenant;
+        }
+
+        @Override
+        public void run() {
+            ran.countDown();
+        }
+    }
+
+    public static class DoExecuteCastingAdapter extends TaskExecutorAdapter {
+        public static final AtomicReference<String> SEEN = new AtomicReference<>();
+
+        public DoExecuteCastingAdapter(Executor concurrentExecutor) {
+            super(concurrentExecutor);
+        }
+
+        @Override
+        protected void doExecute(Executor executor, TaskDecorator decorator, Runnable runnable) {
+            TenantRunnable t = (TenantRunnable) runnable;
+            SEEN.set(t.tenant);
+            executor.execute(runnable);
+        }
+    }
+
+    public static class DoExecuteRoutingAdapter extends TaskExecutorAdapter {
+        public static volatile Executor route;
+
+        public DoExecuteRoutingAdapter(Executor concurrentExecutor) {
+            super(concurrentExecutor);
+        }
+
+        @Override
+        protected void doExecute(Executor executor, TaskDecorator decorator, Runnable runnable) {
+            route.execute(runnable);
+        }
+    }
+
+    private static byte[] readClassBytes(Class<?> c) throws Exception {
+        String res = c.getName().replace('.', '/') + ".class";
+        try (InputStream in = c.getClassLoader().getResourceAsStream(res)) {
+            assertNotNull("class bytes must be readable for " + c.getName(), in);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    @Test
+    public void springTaskExecutorAdapterDoExecuteOverrideFailsClosedWithoutCastOrRoutingLeak() throws Exception {
+        final String teaInternal = "org/springframework/core/task/support/TaskExecutorAdapter";
+        final String teaBinary = "org.springframework.core.task.support.TaskExecutorAdapter";
+        boolean savedLatch = KeployDedupAgent.observedPreCapturedUntrackedExecutor.get();
+        java.util.Set<String> savedUnhooked = ServerEntries.snapshotUnhookedAsyncDispatchers();
+        ExecutorService safePool = new java.util.concurrent.ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.MILLISECONDS, new java.util.concurrent.LinkedBlockingQueue<Runnable>());
+        final AtomicReference<Class<?>> routedTaskClass = new AtomicReference<>();
+        ExecutorService otherPool = new java.util.concurrent.ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.MILLISECONDS, new java.util.concurrent.LinkedBlockingQueue<Runnable>()) {
+            @Override
+            protected void beforeExecute(Thread t, Runnable r) {
+                routedTaskClass.set(r.getClass());
+            }
+        };
+        try {
+            DoExecuteCastingAdapter.SEEN.set(null);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(false);
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(java.util.Collections.<String>emptySet());
+            ServerEntries.unmarkSpringExecutorHookedForTests(teaBinary);
+
+            byte[] rawTea = readClassBytes(TaskExecutorAdapter.class);
+            byte[] hookedTea = new ServerEntries(true).transform(JdkSinkBridgeTest.class.getClassLoader(),
+                    teaInternal, null, JdkSinkBridgeTest.class.getProtectionDomain(), rawTea);
+            assertNotNull("real Spring TaskExecutorAdapter must be instrumented", hookedTea);
+            assertTrue(ServerEntries.isSpringExecutorHooked(teaBinary));
+
+            final java.util.Map<String, byte[]> defs = new java.util.HashMap<>();
+            defs.put(teaBinary, hookedTea);
+            defs.put(DoExecuteCastingAdapter.class.getName(), readClassBytes(DoExecuteCastingAdapter.class));
+            defs.put(DoExecuteRoutingAdapter.class.getName(), readClassBytes(DoExecuteRoutingAdapter.class));
+            ClassLoader cl = new ClassLoader(JdkSinkBridgeTest.class.getClassLoader()) {
+                @Override
+                protected synchronized Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                    byte[] b = defs.get(name);
+                    if (b != null) {
+                        Class<?> c = findLoadedClass(name);
+                        if (c == null) {
+                            c = defineClass(name, b, 0, b.length);
+                        }
+                        if (resolve) {
+                            resolveClass(c);
+                        }
+                        return c;
+                    }
+                    return super.loadClass(name, resolve);
+                }
+            };
+            Class<?> castingCls = cl.loadClass(DoExecuteCastingAdapter.class.getName());
+            Class<?> routingCls = cl.loadClass(DoExecuteRoutingAdapter.class.getName());
+            assertEquals("hooked TaskExecutorAdapter must be the subclass superclass",
+                    cl, castingCls.getSuperclass().getClassLoader());
+            Object casting = castingCls.getConstructor(Executor.class).newInstance(safePool);
+            Object routing = routingCls.getConstructor(Executor.class).newInstance(safePool);
+            routingCls.getField("route").set(null, otherPool);
+
+            assertFalse("doExecute(Executor,TaskDecorator,Runnable) casting override must fail closed",
+                    OrderedPools.isHookedAndVerifiedSpringExecutor(casting));
+            assertFalse("doExecute casting override must fail closed (orPendingInit)",
+                    OrderedPools.isHookedSpringExecutorOrPendingInit(casting));
+            assertFalse("doExecute routing override must fail closed",
+                    OrderedPools.isHookedAndVerifiedSpringExecutor(routing));
+            assertFalse("doExecute routing override must fail closed (orPendingInit)",
+                    OrderedPools.isHookedSpringExecutorOrPendingInit(routing));
+            assertTrue("otherPool with beforeExecute hook must be rejected by OrderedPools",
+                    OrderedPools.orders(otherPool));
+
+            // 1. Casting subclass inside an armed window must receive its original TenantRunnable
+            // (no ClassCastException) and contaminate the window as untracked-executor.
+            RequestGate.open("tea-doexecute-cast", null);
+            Object tok = RequestGate.enter();
+            TenantRunnable t1 = new TenantRunnable("tenant-1");
+            try {
+                castingCls.getMethod("execute", Runnable.class).invoke(casting, t1);
+            } catch (InvocationTargetException e) {
+                fail("doExecute override must not receive Keploy wrapper or throw: " + e.getCause());
+            } finally {
+                RequestGate.exit(tok);
+            }
+            assertTrue("casting task must run", t1.ran.await(5, TimeUnit.SECONDS));
+            assertEquals("tenant-1",
+                    ((AtomicReference<?>) castingCls.getField("SEEN").get(null)).get());
+            RequestGate.WindowOutcome castOut = RequestGate.awaitWindow(TimeUnit.SECONDS.toNanos(5), true);
+            assertFalse("casting doExecute override window must record untracked-executor contamination",
+                    castOut.contaminations.isEmpty());
+
+            // 2. Routing subclass inside an armed window must pass the app's own TenantRunnable
+            // to the routed pool (never RequestGate$Handed) and contaminate the window.
+            RequestGate.open("tea-doexecute-route", null);
+            tok = RequestGate.enter();
+            TenantRunnable t2 = new TenantRunnable("tenant-2");
+            try {
+                routingCls.getMethod("execute", Runnable.class).invoke(routing, t2);
+            } catch (InvocationTargetException e) {
+                fail("routing doExecute override must not throw: " + e.getCause());
+            } finally {
+                RequestGate.exit(tok);
+            }
+            assertTrue("routed task must run", t2.ran.await(5, TimeUnit.SECONDS));
+            assertEquals("routed pool beforeExecute must see app task, not Keploy wrapper",
+                    TenantRunnable.class, routedTaskClass.get());
+            RequestGate.WindowOutcome routeOut = RequestGate.awaitWindow(TimeUnit.SECONDS.toNanos(5), true);
+            assertFalse("routing doExecute override window must record untracked-executor contamination",
+                    routeOut.contaminations.isEmpty());
+        } finally {
+            safePool.shutdownNow();
+            otherPool.shutdownNow();
+            ServerEntries.unmarkSpringExecutorHookedForTests(teaBinary);
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(savedUnhooked);
+            KeployDedupAgent.observedPreCapturedUntrackedExecutor.set(savedLatch);
+            RequestGate.disarm();
+        }
+    }
+
+    @Test
+    public void springTaskExecutorAdapterUninspectableSubclassFailsClosed() throws Exception {
+        final String teaInternal = "org/springframework/core/task/support/TaskExecutorAdapter";
+        final String teaBinary = "org.springframework.core.task.support.TaskExecutorAdapter";
+        final String subInternal = "io/keploy/dedup/SyntheticUninspectableAdapter";
+        final String subBinary = "io.keploy.dedup.SyntheticUninspectableAdapter";
+        Set<String> savedUnhooked = ServerEntries.snapshotUnhookedAsyncDispatchers();
+        ExecutorService safePool = Executors.newSingleThreadExecutor();
+        try {
+            ServerEntries.setHookStatusForTests(true, true, true, true, true);
+            ServerEntries.markSpringExecutorHookedForTests(teaBinary);
+
+            ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+            cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, subInternal, null, teaInternal, null);
+            MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "(Ljava/util/concurrent/Executor;)V", null, null);
+            init.visitCode();
+            init.visitVarInsn(Opcodes.ALOAD, 0);
+            init.visitVarInsn(Opcodes.ALOAD, 1);
+            init.visitMethodInsn(Opcodes.INVOKESPECIAL, teaInternal, "<init>", "(Ljava/util/concurrent/Executor;)V", false);
+            init.visitInsn(Opcodes.RETURN);
+            init.visitMaxs(0, 0);
+            init.visitEnd();
+            // Method referencing a runtime-missing type causes Class.getDeclaredMethods()
+            // to throw NoClassDefFoundError; declaresNamed and OrderedPools must fail closed.
+            MethodVisitor missing = cw.visitMethod(Opcodes.ACC_PUBLIC, "helperWithMissingType",
+                    "()Lio/keploy/dedup/MissingRuntimeTypeForDeclaresNamed;", null, null);
+            missing.visitCode();
+            missing.visitInsn(Opcodes.ACONST_NULL);
+            missing.visitInsn(Opcodes.ARETURN);
+            missing.visitMaxs(0, 0);
+            missing.visitEnd();
+            cw.visitEnd();
+            final byte[] subBytes = cw.toByteArray();
+
+            ClassLoader cl = new ClassLoader(JdkSinkBridgeTest.class.getClassLoader()) {
+                @Override
+                protected Class<?> findClass(String name) throws ClassNotFoundException {
+                    if (subBinary.equals(name)) {
+                        return defineClass(name, subBytes, 0, subBytes.length);
+                    }
+                    throw new ClassNotFoundException(name);
+                }
+            };
+            Class<?> subCls = cl.loadClass(subBinary);
+            Object subInst = subCls.getConstructor(Executor.class).newInstance(safePool);
+
+            assertTrue("declaresNamed must fail closed when getDeclaredMethods throws NoClassDefFoundError",
+                    OrderedPools.declaresNamed(subCls, "doExecute"));
+            assertFalse("uninspectable TaskExecutorAdapter subclass must fail closed",
+                    OrderedPools.isHookedAndVerifiedSpringExecutor(subInst));
+            assertFalse("uninspectable TaskExecutorAdapter subclass must fail closed (orPendingInit)",
+                    OrderedPools.isHookedSpringExecutorOrPendingInit(subInst));
+        } finally {
+            safePool.shutdownNow();
+            ServerEntries.unmarkSpringExecutorHookedForTests(teaBinary);
+            ServerEntries.setHookStatusForTests(false, false, false, false, false);
+            ServerEntries.restoreUnhookedAsyncDispatchers(savedUnhooked);
+        }
+    }
+
+    private static byte[] generateSimpleClass(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] generateSyntheticPgConnection() {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "org/postgresql/jdbc/PgConnection", null, "java/lang/Object", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        MethodVisitor syncAbort = cw.visitMethod(Opcodes.ACC_PUBLIC, "abort", "()V", null, null);
+        syncAbort.visitCode();
+        syncAbort.visitInsn(Opcodes.RETURN);
+        syncAbort.visitMaxs(0, 0);
+        syncAbort.visitEnd();
+        MethodVisitor abort = cw.visitMethod(Opcodes.ACC_PUBLIC, "abort", "(Ljava/util/concurrent/Executor;)V", null, null);
+        abort.visitCode();
+        abort.visitInsn(Opcodes.RETURN);
+        abort.visitMaxs(0, 0);
+        abort.visitEnd();
+        MethodVisitor timer = cw.visitMethod(Opcodes.ACC_PUBLIC, "addTimerTask", "(Ljava/util/Timer;Ljava/util/TimerTask;J)V", null, null);
+        timer.visitCode();
+        timer.visitVarInsn(Opcodes.ALOAD, 1);
+        timer.visitVarInsn(Opcodes.ALOAD, 2);
+        timer.visitVarInsn(Opcodes.LLOAD, 3);
+        timer.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Timer", "schedule", "(Ljava/util/TimerTask;J)V", false);
+        timer.visitInsn(Opcodes.RETURN);
+        timer.visitMaxs(0, 0);
+        timer.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] generateSyntheticFutureUtils(boolean includeUnrewrittenFork) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "org/springframework/util/concurrent/FutureUtils", null, "java/lang/Object", null);
+        MethodVisitor m1 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callAsync",
+                "(Ljava/util/concurrent/CompletableFuture;Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;",
+                null, null);
+        m1.visitCode();
+        m1.visitVarInsn(Opcodes.ALOAD, 0);
+        m1.visitVarInsn(Opcodes.ALOAD, 1);
+        m1.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/CompletableFuture", "completeAsync",
+                "(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;", false);
+        m1.visitInsn(Opcodes.ARETURN);
+        m1.visitMaxs(0, 0);
+        m1.visitEnd();
+        MethodVisitor m2 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callAsync",
+                "(Ljava/util/concurrent/CompletableFuture;Ljava/util/function/Supplier;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;",
+                null, null);
+        m2.visitCode();
+        m2.visitVarInsn(Opcodes.ALOAD, 0);
+        m2.visitVarInsn(Opcodes.ALOAD, 1);
+        m2.visitVarInsn(Opcodes.ALOAD, 2);
+        m2.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/CompletableFuture", "completeAsync",
+                "(Ljava/util/function/Supplier;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;", false);
+        m2.visitInsn(Opcodes.ARETURN);
+        m2.visitMaxs(0, 0);
+        m2.visitEnd();
+        if (includeUnrewrittenFork) {
+            MethodVisitor m3 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "bad",
+                    "(Ljava/util/concurrent/ForkJoinTask;)Ljava/util/concurrent/ForkJoinTask;", null, null);
+            m3.visitCode();
+            m3.visitVarInsn(Opcodes.ALOAD, 0);
+            m3.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/ForkJoinTask", "fork",
+                    "()Ljava/util/concurrent/ForkJoinTask;", false);
+            m3.visitInsn(Opcodes.ARETURN);
+            m3.visitMaxs(0, 0);
+            m3.visitEnd();
+        }
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] generateSyntheticFutureUtilsNoCompleteAsync(
+            boolean includeUnrewrittenInvoke, boolean includeOtherGateCall) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "org/springframework/util/concurrent/FutureUtils",
+                null, "java/lang/Object", null);
+        if (includeUnrewrittenInvoke) {
+            MethodVisitor m = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callAsync",
+                    "(Ljava/util/concurrent/ForkJoinPool;Ljava/util/concurrent/ForkJoinTask;)Ljava/lang/Object;",
+                    null, null);
+            m.visitCode();
+            m.visitVarInsn(Opcodes.ALOAD, 0);
+            m.visitVarInsn(Opcodes.ALOAD, 1);
+            m.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/ForkJoinPool", "invoke",
+                    "(Ljava/util/concurrent/ForkJoinTask;)Ljava/lang/Object;", false);
+            m.visitInsn(Opcodes.ARETURN);
+            m.visitMaxs(0, 0);
+            m.visitEnd();
+        }
+        if (includeOtherGateCall) {
+            MethodVisitor m = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "touchGate",
+                    "()Ljava/lang/Object;", null, null);
+            m.visitCode();
+            m.visitMethodInsn(Opcodes.INVOKESTATIC, "io/keploy/dedup/RequestGate", "enter",
+                    "()Ljava/lang/Object;", false);
+            m.visitInsn(Opcodes.ARETURN);
+            m.visitMaxs(0, 0);
+            m.visitEnd();
+        }
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] generateSyntheticAlreadyRewrittenFutureUtilsWithFjpInvoke() {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "org/springframework/util/concurrent/FutureUtils",
+                null, "java/lang/Object", null);
+        MethodVisitor m1 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callAsync",
+                "(Ljava/util/concurrent/CompletableFuture;Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;",
+                null, null);
+        m1.visitCode();
+        m1.visitVarInsn(Opcodes.ALOAD, 0);
+        m1.visitVarInsn(Opcodes.ALOAD, 1);
+        m1.visitMethodInsn(Opcodes.INVOKESTATIC, "io/keploy/dedup/RequestGate", "completeAsync",
+                "(Ljava/util/concurrent/CompletableFuture;Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;",
+                false);
+        m1.visitInsn(Opcodes.ARETURN);
+        m1.visitMaxs(0, 0);
+        m1.visitEnd();
+        MethodVisitor m2 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "extraInvoke",
+                "(Ljava/util/concurrent/ForkJoinPool;Ljava/util/concurrent/ForkJoinTask;)Ljava/lang/Object;",
+                null, null);
+        m2.visitCode();
+        m2.visitVarInsn(Opcodes.ALOAD, 0);
+        m2.visitVarInsn(Opcodes.ALOAD, 1);
+        m2.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/ForkJoinPool", "invoke",
+                "(Ljava/util/concurrent/ForkJoinTask;)Ljava/lang/Object;", false);
+        m2.visitInsn(Opcodes.ARETURN);
+        m2.visitMaxs(0, 0);
+        m2.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] generateSyntheticTaskExecutorAdapter(String internalName, boolean asSubclass) {
+        String superName = asSubclass
+                ? "org/springframework/core/task/support/TaskExecutorAdapter"
+                : "java/lang/Object";
+        String[] ifaces = asSubclass ? null : new String[] {"java/util/concurrent/Executor"};
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, internalName, null, superName, ifaces);
+        if (!asSubclass) {
+            cw.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL, "concurrentExecutor",
+                    "Ljava/util/concurrent/Executor;", null, null).visitEnd();
+        }
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>",
+                "(Ljava/util/concurrent/Executor;)V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        if (asSubclass) {
+            init.visitVarInsn(Opcodes.ALOAD, 1);
+            init.visitMethodInsn(Opcodes.INVOKESPECIAL, superName, "<init>",
+                    "(Ljava/util/concurrent/Executor;)V", false);
+        } else {
+            init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+            init.visitVarInsn(Opcodes.ALOAD, 0);
+            init.visitVarInsn(Opcodes.ALOAD, 1);
+            init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "concurrentExecutor",
+                    "Ljava/util/concurrent/Executor;");
+        }
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor exec = cw.visitMethod(Opcodes.ACC_PUBLIC, "execute", "(Ljava/lang/Runnable;)V", null, null);
+        exec.visitCode();
+        if (asSubclass) {
+            exec.visitVarInsn(Opcodes.ALOAD, 0);
+            exec.visitVarInsn(Opcodes.ALOAD, 1);
+            exec.visitMethodInsn(Opcodes.INVOKESPECIAL, superName, "execute", "(Ljava/lang/Runnable;)V", false);
+        } else {
+            exec.visitVarInsn(Opcodes.ALOAD, 0);
+            exec.visitFieldInsn(Opcodes.GETFIELD, internalName, "concurrentExecutor",
+                    "Ljava/util/concurrent/Executor;");
+            exec.visitVarInsn(Opcodes.ALOAD, 1);
+            exec.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/concurrent/Executor", "execute",
+                    "(Ljava/lang/Runnable;)V", true);
+        }
+        exec.visitInsn(Opcodes.RETURN);
+        exec.visitMaxs(0, 0);
+        exec.visitEnd();
+
+        if (!asSubclass) {
+            MethodVisitor sub = cw.visitMethod(Opcodes.ACC_PUBLIC, "submit",
+                    "(Ljava/lang/Runnable;)Ljava/util/concurrent/Future;", null, null);
+            sub.visitCode();
+            sub.visitInsn(Opcodes.ACONST_NULL);
+            sub.visitInsn(Opcodes.ARETURN);
+            sub.visitMaxs(0, 0);
+            sub.visitEnd();
+        }
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] generateExecutorMethodRefClass(String internalName, String ownerInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "make",
+                "(L" + ownerInternal + ";)Ljava/util/function/Consumer;", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        org.objectweb.asm.Handle bsm = new org.objectweb.asm.Handle(
+                Opcodes.H_INVOKESTATIC,
+                "java/lang/invoke/LambdaMetafactory",
+                "metafactory",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+                        + "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;"
+                        + "Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                false);
+        org.objectweb.asm.Handle target = new org.objectweb.asm.Handle(
+                Opcodes.H_INVOKEVIRTUAL, ownerInternal, "execute", "(Ljava/lang/Runnable;)V", false);
+        mv.visitInvokeDynamicInsn("accept", "(L" + ownerInternal + ";)Ljava/util/function/Consumer;",
+                bsm, Type.getMethodType("(Ljava/lang/Object;)V"), target,
+                Type.getMethodType("(Ljava/lang/Runnable;)V"));
+        mv.visitInsn(Opcodes.ARETURN);
         mv.visitMaxs(0, 0);
         mv.visitEnd();
         cw.visitEnd();

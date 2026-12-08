@@ -46,9 +46,10 @@ import java.util.logging.Logger;
  *   <li>Exact JDK 21+ {@code java.util.concurrent.ThreadPerTaskExecutor}.</li>
  *   <li>Known Spring executor types ({@code SimpleAsyncTaskExecutor},
  *       {@code ThreadPoolTaskExecutor}, {@code ThreadPoolTaskScheduler},
- *       {@code ConcurrentTaskExecutor}, and Spring's own anonymous inner
- *       {@code ThreadPoolTaskExecutor$} / {@code ThreadPoolTaskScheduler$}
- *       subclasses) verified through to an allow-listed inner pool.</li>
+ *       {@code ConcurrentTaskExecutor}, {@code TaskExecutorAdapter}, and
+ *       Spring's own anonymous inner {@code ThreadPoolTaskExecutor$} /
+ *       {@code ThreadPoolTaskScheduler$} subclasses) verified through to an
+ *       allow-listed inner pool.</li>
  * </ul>
  *
  * <p>Any unknown or unclassified executor (e.g., Hazelcast
@@ -208,7 +209,7 @@ final class OrderedPools {
                         || declares(c, "submitListenable", Callable.class)
                         || declares(c, "submitCompletable", Runnable.class)
                         || declares(c, "submitCompletable", Callable.class)
-                        || declares(c, "doExecute", Runnable.class)) {
+                        || declaresNamed(c, "doExecute")) {
                     return Boolean.TRUE;
                 }
             }
@@ -249,6 +250,7 @@ final class OrderedPools {
             if (SPRING_POOL.equals(name)
                     || SPRING_SCHEDULER.equals(name)
                     || SPRING_CONCURRENT.equals(name)
+                    || SPRING_TASK_EXECUTOR_ADAPTER.equals(name)
                     || SPRING_SIMPLE_ASYNC.equals(name)
                     || SPRING_SIMPLE_SCHEDULER.equals(name)) {
                 hookedBase = name;
@@ -284,6 +286,7 @@ final class OrderedPools {
             if (SPRING_POOL.equals(name)
                     || SPRING_SCHEDULER.equals(name)
                     || SPRING_CONCURRENT.equals(name)
+                    || SPRING_TASK_EXECUTOR_ADAPTER.equals(name)
                     || SPRING_SIMPLE_ASYNC.equals(name)
                     || SPRING_SIMPLE_SCHEDULER.equals(name)) {
                 hookedBase = name;
@@ -391,6 +394,20 @@ final class OrderedPools {
             type.getDeclaredMethod(name, params);
             return true;
         } catch (NoSuchMethodException e) {
+            return false;
+        } catch (LinkageError | RuntimeException e) {
+            // Conservative: if we cannot inspect the subclass, treat it as overriding.
+            return true;
+        }
+    }
+
+    static boolean declaresNamed(Class<?> type, String name) {
+        try {
+            for (Method m : type.getDeclaredMethods()) {
+                if (name.equals(m.getName())) {
+                    return true;
+                }
+            }
             return false;
         } catch (LinkageError | RuntimeException e) {
             // Conservative: if we cannot inspect the subclass, treat it as overriding.

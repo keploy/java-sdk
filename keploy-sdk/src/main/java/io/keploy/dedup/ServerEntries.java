@@ -105,6 +105,10 @@ final class ServerEntries implements ClassFileTransformer {
                 "listener", "doInvokeListener");
         // Spring's executors a request hands work to.
         addAsync("org/springframework/core/task/SimpleAsyncTaskExecutor", "doExecute", "submitCompletable");
+        // TaskExecutorAdapter inherits AsyncTaskExecutor's default submitCompletable,
+        // which delegates to FutureUtils.callAsync / execute rather than declaring its own.
+        addAsync("org/springframework/core/task/support/TaskExecutorAdapter", "execute", "submit",
+                "submitListenable");
         addAsync("org/springframework/scheduling/concurrent/SimpleAsyncTaskScheduler", "execute", "submit",
                 "submitListenable", "submitCompletable");
         addAsync("org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor", "execute", "submit",
@@ -156,6 +160,14 @@ final class ServerEntries implements ClassFileTransformer {
         // Boot 3 Servlet MVC autoconfig; latch on first reactive multipart call.
         addLatchOnCall("org/springframework/http/codec/multipart/DefaultPartHttpMessageReader",
                 "spring-reactive-multipart", "read", "setBlockingOperationScheduler");
+        // PostgreSQL JDBC 42.7.4 (PgConnection.java:1349-1352, 1707-1719):
+        // addTimerTask schedules internal StatementCancelTimerTask on SharedTimer
+        // (gated at runtime by SinkAllowlist.isAllowlistedTimerSched), while
+        // public abort(Executor) dispatches on a caller-supplied Executor and
+        // latches fail-closed on first invocation (protected 0-arg abort() runs
+        // synchronously via queryExecutor.abort() without an executor).
+        addLatchOnCall("org/postgresql/jdbc/PgConnection",
+                "pgjdbc-connection-abort", "abort(Ljava/util/concurrent/Executor;)");
         // Dropwizard / Metrics / Jersey classes loaded unconditionally at server
         // bootstrap even on synchronous-only REST apps; latch on first actual
         // async, scheduled, parallel, or streaming invocation.
@@ -440,6 +452,7 @@ final class ServerEntries implements ClassFileTransformer {
                     "org/springframework/context/event/SimpleApplicationEventMulticaster",
                     "org/springframework/core/task/AsyncTaskExecutor",
                     "org/springframework/core/task/SimpleAsyncTaskExecutor",
+                    "org/springframework/core/task/support/TaskExecutorAdapter",
                     "org/springframework/scheduling/concurrent/SimpleAsyncTaskScheduler",
                     "org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor",
                     "org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor$1",
@@ -578,6 +591,14 @@ final class ServerEntries implements ClassFileTransformer {
                     "com/zaxxer/hikari/util/ConcurrentBag",
                     "com/mysql/cj/jdbc/AbandonedConnectionCleanupThread",
                     "org/postgresql/Driver",
+                    // PostgreSQL JDBC 42.6.x-42.7.9 (LazyCleaner.java:38-169) and
+                    // 42.7.10+ (LazyCleanerImpl.java:175-235, multi-release JAR:
+                    // JDK 8 uses ForkJoinPool.commonPool().execute; JDK 11+ uses
+                    // java.lang.ref.Cleaner): driver-internal "PostgreSQL-JDBC-Cleaner"
+                    // ReferenceQueue cleanup for leaked connections/timers; never runs
+                    // application callbacks.
+                    "org/postgresql/util/LazyCleaner",
+                    "org/postgresql/util/LazyCleanerImpl",
                     "org/h2/mvstore/FileStore",
                     "org/h2/mvstore/MVStore",
                     "org/h2/mvstore/db/LobStorageMap",
@@ -717,6 +738,8 @@ final class ServerEntries implements ClassFileTransformer {
 
     private static final String SPRING_EVENT_MULTICASTER =
             "org/springframework/context/event/SimpleApplicationEventMulticaster";
+    private static final String SPRING_FUTURE_UTILS =
+            "org/springframework/util/concurrent/FutureUtils";
 
     private static final Set<String> RAW_CONSUMER_OWNERS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "org/apache/kafka/clients/consumer/KafkaConsumer",
@@ -1406,6 +1429,9 @@ final class ServerEntries implements ClassFileTransformer {
         }
         if (SPRING_EVENT_MULTICASTER.equals(className)) {
             return hookSpringEventMulticaster(loader, className, classfileBuffer);
+        }
+        if (SPRING_FUTURE_UTILS.equals(className)) {
+            return hookSpringFutureUtils(loader, className, protectionDomain, classfileBuffer);
         }
         if (XNIO_WORKER.equals(className)) {
             return hookXnioWorker(loader, className, protectionDomain, classfileBuffer);
@@ -2277,6 +2303,32 @@ final class ServerEntries implements ClassFileTransformer {
                 return null;
             }
         }
+        if (SPRING_FUTURE_UTILS.equals(className)) {
+            synchronized (changed) {
+                Set<String> names = changed.get(loader);
+                if (names == null || !names.contains(className)) {
+                    return null;
+                }
+            }
+            try {
+                byte[] updated = wrapExecutorCalls(classfile);
+                if (updated != null) {
+                    scanRemainingDispatchPrimitives(className, updated);
+                    return updated;
+                }
+                if (!carriesFutureUtilsRewrite(classfile)) {
+                    recordUnhookedAsyncDispatcher("java.util.concurrent.CompletableFuture.completeAsync", className);
+                } else {
+                    scanRemainingDispatchPrimitives(className, classfile);
+                }
+                return null;
+            } catch (Throwable t) {
+                asyncHookFailed = true;
+                recordUnhookedAsyncDispatcher("java.util.concurrent.CompletableFuture.completeAsync", className);
+                LOGGER.log(Level.WARNING, "Keploy dedup could not re-hook " + className, t);
+                return null;
+            }
+        }
         if (XNIO_WORKER.equals(className)) {
             synchronized (changed) {
                 Set<String> names = changed.get(loader);
@@ -2975,6 +3027,56 @@ final class ServerEntries implements ClassFileTransformer {
         }
     }
 
+    // Spring Framework 6.2.12 (FutureUtils.java:callAsync): AsyncTaskExecutor.submitCompletable
+    // delegates to FutureUtils.callAsync(Callable, Executor), which calls
+    // CompletableFuture.completeAsync(Supplier, Executor) (and 1-arg callAsync calls
+    // CompletableFuture.completeAsync(Supplier)). Rewrite those call sites to
+    // RequestGate.completeAsync so tracked @Async CompletableFuture hand-offs keep
+    // asyncExecutors=true while untracked/ordered executors still fail closed at runtime.
+    private byte[] hookSpringFutureUtils(ClassLoader loader, String className,
+            ProtectionDomain protectionDomain, byte[] classfileBuffer) {
+        String name = className.replace('/', '.');
+        try {
+            if (isInterface(classfileBuffer)) {
+                return null;
+            }
+            scanUnhookedReferences(className, classfileBuffer, false, false);
+            if (!canAccessGate(loader, protectionDomain)) {
+                if (seesGate(loader)) {
+                    jpmsGuardTriggered = true;
+                } else {
+                    asyncHookFailed = true;
+                }
+                recordUnhookedAsyncDispatcher("java.util.concurrent.CompletableFuture.completeAsync", className);
+                return null;
+            }
+            byte[] updated = wrapExecutorCalls(classfileBuffer);
+            if (updated == null) {
+                if (!carriesFutureUtilsRewrite(classfileBuffer)) {
+                    recordUnhookedAsyncDispatcher("java.util.concurrent.CompletableFuture.completeAsync", className);
+                } else {
+                    scanRemainingDispatchPrimitives(className, classfileBuffer);
+                }
+                return null;
+            }
+            scanRemainingDispatchPrimitives(className, updated);
+            synchronized (changed) {
+                Set<String> names = changed.get(loader);
+                if (names == null) {
+                    names = new HashSet<>();
+                    changed.put(loader, names);
+                }
+                names.add(className);
+            }
+            return updated;
+        } catch (Throwable t) {
+            asyncHookFailed = true;
+            recordUnhookedAsyncDispatcher("java.util.concurrent.CompletableFuture.completeAsync", className);
+            LOGGER.log(Level.WARNING, "Keploy dedup could not hook " + name, t);
+            return null;
+        }
+    }
+
     static byte[] wrapSpringEventMulticaster(byte[] classfile) {
         ClassReader reader = new ClassReader(classfile);
         ClassWriter writer = new ClassWriter(reader, 0);
@@ -3051,6 +3153,62 @@ final class ServerEntries implements ClassFileTransformer {
                     ? "<unknown>" : sourceClass.replace('/', '.');
             LOGGER.log(Level.INFO, "Keploy dedup: observed reference to unhooked async dispatcher "
                     + dispatcher + " in " + from + "; declaring asyncExecutors=false");
+        }
+    }
+
+    private static boolean carriesFutureUtilsRewrite(byte[] classfile) {
+        if (classfile == null || classfile.length < 16) {
+            return false;
+        }
+        final boolean[] found = {false};
+        try {
+            new ClassReader(classfile).accept(new ClassVisitor(Opcodes.ASM9) {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                        String[] exceptions) {
+                    return new MethodVisitor(Opcodes.ASM9) {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String mname, String desc,
+                                boolean isInterface) {
+                            if (opcode == Opcodes.INVOKESTATIC && GATE.equals(owner)
+                                    && "completeAsync".equals(mname)) {
+                                found[0] = true;
+                            }
+                        }
+                    };
+                }
+            }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        } catch (Throwable ignored) {
+            return false;
+        }
+        return found[0];
+    }
+
+    static void scanRemainingDispatchPrimitives(String className, byte[] classfile) {
+        if (classfile == null || classfile.length < 16) {
+            return;
+        }
+        try {
+            ClassReader reader = new ClassReader(classfile);
+            reader.accept(new ClassVisitor(Opcodes.ASM9) {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                        String[] exceptions) {
+                    return new MethodVisitor(Opcodes.ASM9) {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String mname, String desc,
+                                boolean isInterface) {
+                            Set<String> methods = DISPATCH_PRIMITIVE_METHODS.get(owner);
+                            if (methods != null && methods.contains(mname)) {
+                                recordUnhookedAsyncDispatcher(owner.replace('/', '.') + "." + mname, className);
+                            }
+                        }
+                    };
+                }
+            }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        } catch (Throwable t) {
+            asyncHookFailed = true;
+            recordUnhookedAsyncDispatcher("scan-error:" + t.getClass().getSimpleName(), className);
         }
     }
 
@@ -3291,6 +3449,7 @@ final class ServerEntries implements ClassFileTransformer {
 
     private static boolean isHookedSpringMethodRefOwner(String owner) {
         return "org/springframework/core/task/SimpleAsyncTaskExecutor".equals(owner)
+                || "org/springframework/core/task/support/TaskExecutorAdapter".equals(owner)
                 || "org/springframework/scheduling/concurrent/SimpleAsyncTaskScheduler".equals(owner)
                 || "org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor".equals(owner)
                 || "org/springframework/scheduling/concurrent/ThreadPoolTaskScheduler".equals(owner)
