@@ -292,6 +292,37 @@ public class ServerTailTest {
         assertSpringHandOffs(fork, "scheduled", "simplescheduled");
     }
 
+    @Test
+    public void springSixAsyncCompletableFutureKeepsAsyncExecutorsTrue() throws Exception {
+        String spec = System.getProperty("java.specification.version");
+        Assume.assumeTrue("Spring 6 needs Java 17", !spec.startsWith("1.") && Integer.parseInt(spec) >= 17);
+        File target = new File(ServerTailTest.class.getProtectionDomain().getCodeSource().getLocation().toURI())
+                .getParentFile();
+        Fork fork = new Fork("tomcat", "2000", 0);
+        fork.springJars = new File(target, "spring6");
+        File[] jars = fork.springJars.listFiles((dir, name) -> name.endsWith(".jar"));
+        assertTrue("no Spring 6 jars in " + fork.springJars + " (the build's spring6-rows profile copies them)",
+                jars != null && jars.length == 8);
+        fork.queries.add("async=completable&sleep=500");
+        fork.queries.add("async=async&sleep=500");
+        Result result = run(fork);
+        assertEquals(result.log, 2, result.covs.size());
+        for (int i = 0; i < result.covs.size(); i++) {
+            String cov = result.covs.get(i);
+            assertTrue(fork.queries.get(i) + ": " + cov, cov.contains("\"" + ASYNC_TAIL + "\""));
+            assertFalse(fork.queries.get(i) + ": " + cov, cov.contains("windowCut"));
+            assertFalse(fork.queries.get(i) + ": " + cov, cov.contains("contaminated"));
+        }
+        assertTrue("Spring 6.2 @Async + FutureUtils must keep asyncExecutors=true, got HELLO: "
+                + result.lastHello + "\nlog:\n" + result.log,
+                result.lastHello != null && result.lastHello.contains("\"asyncExecutors\":true"));
+        assertTrue("Spring 6.2 TaskExecutorAdapter must be instrumented:\n" + result.log,
+                result.log.contains("Keploy dedup counts Spring's async tasks ("
+                        + "org.springframework.core.task.support.TaskExecutorAdapter)"));
+        assertFalse("FutureUtils must not latch asyncExecutors=false:\n" + result.log,
+                result.log.contains("declaring asyncExecutors=false"));
+    }
+
     // assertSpringHandOffs runs a test for each way AsyncWork hands work to
     // Spring, then one for each poller named: each hand-off's work lands in
     // its test, and no poller's is waited for.
@@ -374,6 +405,7 @@ public class ServerTailTest {
     private static final class Result {
         String cov;
         final List<String> covs = new ArrayList<>();
+        String lastHello;
         String log;
     }
 
@@ -523,11 +555,13 @@ public class ServerTailTest {
                     String hello = in.readLine();
                     assertTrue("expected HELLO frame on connect, got " + hello,
                             hello != null && hello.startsWith("HELLO "));
+                    result.lastHello = hello;
                     for (int test = 1; test <= tests; test++) {
                         String fullId = "test-set-0/test-" + test;
                         send(out, "START " + fullId);
                         String startReply = in.readLine();
                         while (startReply != null && startReply.startsWith("HELLO ")) {
+                            result.lastHello = startReply;
                             startReply = in.readLine();
                         }
                         assertEquals("ACK", startReply);
@@ -536,6 +570,7 @@ public class ServerTailTest {
                         send(out, "END " + fullId);
                         String cov = in.readLine();
                         while (cov != null && cov.startsWith("HELLO ")) {
+                            result.lastHello = cov;
                             cov = in.readLine();
                         }
                         assertTrue(cov, cov != null && cov.startsWith("COV "));

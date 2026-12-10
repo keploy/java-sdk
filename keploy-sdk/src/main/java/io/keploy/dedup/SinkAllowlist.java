@@ -225,6 +225,17 @@ final class SinkAllowlist {
                     // private cleanupThreadExecutorService polls ReferenceQueue<MysqlConnection>
                     // to close leaked sockets; never runs user callbacks.
                     "com.mysql.cj.jdbc.AbandonedConnectionCleanupThread",
+                    // PostgreSQL JDBC 42.6.x-42.7.9 (LazyCleaner.java:38-169) and
+                    // 42.7.10+ (LazyCleanerImpl.java:175-235): singleton driver-internal
+                    // "PostgreSQL-JDBC-Cleaner" ReferenceQueue cleanup for leaked
+                    // connections/timers. Allowed by caller class only (assuming apps do
+                    // not register user callbacks on pgjdbc's public LazyCleaner.register).
+                    "org.postgresql.util.LazyCleaner",
+                    "org.postgresql.util.LazyCleanerImpl",
+                    // PostgreSQL JDBC 42.7.4 (SharedTimer.java:47-73): creates driver-internal
+                    // "PostgreSQL-JDBC-SharedTimer-N" daemon Timer thread used only for statement
+                    // query-timeout cancellation (Timer.schedule remains gated in isAllowlistedTimerSched).
+                    "org.postgresql.util.SharedTimer",
                     // H2 2.5.252 (MathUtils.java:65-122): getSecureRandom() spawns one
                     // "Generate Seed" daemon thread calling SecureRandom.generateSeed().
                     "org.h2.util.MathUtils",
@@ -357,6 +368,10 @@ final class SinkAllowlist {
             if (callerOut != null && callerOut.length > 0) {
                 callerOut[0] = caller;
             }
+            if ("org.postgresql.util.LazyCleanerImpl".equals(caller)
+                    && ((ForkJoinWorkerThread) thread).getPool() == java.util.concurrent.ForkJoinPool.commonPool()) {
+                return true;
+            }
             return isAllowlistedJvmCaller(caller);
         }
         String caller = explicitCaller != null ? explicitCaller : firstExternalCaller();
@@ -487,6 +502,13 @@ final class SinkAllowlist {
         if ("java.lang.VirtualThread".equals(caller)) {
             return true;
         }
+        // PostgreSQL JDBC 42.7.10+ (LazyCleanerImpl.java:175-235, JDK 8 root):
+        // submits only its own driver-internal ReferenceQueue polling lambda to
+        // ForkJoinPool.commonPool(); non-commonPool FJP submits stay fail-closed.
+        if ("org.postgresql.util.LazyCleanerImpl".equals(caller)
+                && pool == java.util.concurrent.ForkJoinPool.commonPool()) {
+            return true;
+        }
         return false;
     }
 
@@ -505,6 +527,14 @@ final class SinkAllowlist {
         if (caller != null && (isAllowlistedJvmCaller(caller)
                 || "org.eclipse.jetty.util.thread.TimerScheduler".equals(caller)
                 || INFRA_POOL_CALLERS.contains(caller))) {
+            return true;
+        }
+        // PostgreSQL JDBC 42.7.4 (PgConnection.java:1349-1352, StatementCancelTimerTask.java):
+        // PgStatement query-timeout cancellation schedules only driver-internal
+        // StatementCancelTimerTask; arbitrary TimerTasks passed to addTimerTask fail closed.
+        if ("org.postgresql.jdbc.PgConnection".equals(caller)
+                && task != null
+                && "org.postgresql.jdbc.StatementCancelTimerTask".equals(task.getClass().getName())) {
             return true;
         }
         return false;
@@ -1280,7 +1310,7 @@ final class SinkAllowlist {
         }
     }
 
-    private static boolean isSkippedCallerFrame(String cn, boolean skipVirtualThreadFrames, String skipClassName) {
+    static boolean isSkippedCallerFrame(String cn, boolean skipVirtualThreadFrames, String skipClassName) {
         return (skipClassName != null && skipClassName.equals(cn))
                 || "io.keploy.dedup.bootstrap.KeploySinkBridge".equals(cn)
                 || "io.keploy.dedup.SinkAllowlist".equals(cn)
@@ -1305,6 +1335,7 @@ final class SinkAllowlist {
                 || "java.util.concurrent.Executors$FinalizableDelegatedExecutorService".equals(cn)
                 || "java.util.concurrent.Executors$DelegatedScheduledExecutorService".equals(cn)
                 || "java.util.concurrent.ForkJoinPool".equals(cn)
+                || "java.util.concurrent.ForkJoinPool$WorkQueue".equals(cn)
                 || "java.util.concurrent.ForkJoinTask".equals(cn)
                 || "java.util.concurrent.CompletableFuture".equals(cn)
                 || "java.util.Timer".equals(cn);
