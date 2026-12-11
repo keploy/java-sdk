@@ -201,7 +201,7 @@ public final class KeployExtension implements BeforeAllCallback, BeforeEachCallb
             }
             Map<String, Object> a = client.begin(t);
             if (AgentClient.ACTION_SKIP.equals(a.get("action"))) {
-                return keployText(AgentClient.text(a, "reason"), "keploy: set aside (the agent gave no reason)");
+                return keployText(AgentClient.text(a, "reason"), "keploy: filtered (the agent gave no reason)");
             }
             return null;
         }
