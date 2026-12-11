@@ -134,7 +134,7 @@ class ExtensionTest {
         assertEquals(Arrays.asList("begin " + F + "Orders::passes()", "other.afterEach", "@AfterAll"), l.subList(at, l.size()));
         FakeAgent.LOG.clear();
         answer("begin", "charges()", "{\"v\":1,\"status\":\"ok\",\"action\":\"skip\"}");
-        assertEquals(map("charges()", "ABORTED: keploy: set aside (the agent gave no reason)"), results(run(Fixtures.Payments.class)));
+        assertEquals(map("charges()", "ABORTED: keploy: filtered (the agent gave no reason)"), results(run(Fixtures.Payments.class)));
         answer("begin", "cleans()", "{\"v\":1,\"status\":\"ok\",\"action\":\"skip\",\"reason\":\"keploy: held\"}");
         assertEquals(map("cleans()", "ABORTED: keploy: held"), results(run(Fixtures.AfterEachFails.class)));
         assertEquals(Arrays.asList("begin " + F + "Payments::charges()", "begin " + F + "AfterEachFails::cleans()"), log());

@@ -66,7 +66,7 @@ nothing, and the suite runs as plain JUnit.
   callback, with its outcome: passed, failed, or skipped (a failed
   assumption). The calls `@BeforeAll` and `@AfterAll` methods make belong to
   the test JVM, outside every test.
-- A test keploy set aside is aborted (JUnit's skip) with keploy's reason, and
+- A test keploy filtered is aborted (JUnit's skip) with keploy's reason, and
   none of its `@BeforeEach`, test or `@AfterEach` methods runs (other
   extensions' AfterEach callbacks do, as JUnit runs them after any BeforeEach
   callback stops a test). A line on stderr names it.
