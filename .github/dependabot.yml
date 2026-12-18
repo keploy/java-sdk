@@ -1,0 +1,34 @@
+# Weekly, grouped Dependabot updates for the Java SDK.
+# Grouping keeps the PR count bounded (at most three a week: Actions,
+# root reactor, junit5 module) instead of one PR per dependency.
+# The e2e/shop fixture POM is deliberately not covered: it is a test
+# fixture, not a shipped dependency surface.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      actions:
+        patterns:
+          - "*"
+  - package-ecosystem: maven
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      maven-dependencies:
+        patterns:
+          - "*"
+  - package-ecosystem: maven
+    directory: /keploy-junit5
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      junit5-dependencies:
+        patterns:
+          - "*"
